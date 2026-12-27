@@ -346,7 +346,7 @@ fn setup_world(
         image: png_cache
             .load_png(&asset("explorer.png"), &mut images)
             .handle,
-        tile_size: UVec2::new(24, 32),
+        tile_size: UVec2::new(32, 48),
         columns: 8,
         rows: 2,
     };
