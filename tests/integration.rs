@@ -1191,7 +1191,7 @@ fn a_reload_keeps_the_world_state_and_never_closes_a_door_on_the_player() {
 fn demo(file: &str) -> PathBuf {
     PathBuf::from(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../assets/demos/flashback"
+        "/../../assets/local/flashback/demo"
     ))
     .join(file)
 }

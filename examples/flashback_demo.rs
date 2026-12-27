@@ -95,7 +95,7 @@ const TEXT_SCALE: f32 = 0.25;
 fn asset_root() -> PathBuf {
     let root = PathBuf::from(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../assets/demos/flashback"
+        "/../../assets/local/flashback/demo"
     ));
     root.canonicalize().unwrap_or(root)
 }
