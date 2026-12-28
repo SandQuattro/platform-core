@@ -785,24 +785,29 @@ fn try_grab_ledge(
     let side: isize = if body.facing >= 0.0 { 1 } else { -1 };
     let facing = side as f32;
     let probe_x = body.pos.x + facing * (body.standing_half.x + cfg.ledge_probe_x);
-    let col = (probe_x / ts).floor() as isize;
-    let wall_x = if side > 0 { col } else { col + 1 } as f32 * ts;
+    let center_col = (body.pos.x / ts).floor() as isize;
+    let reach = ((probe_x / ts).floor() as isize - center_col).abs();
     let hand_y = body.pos.y + cfg.hand_offset_y;
     // Rows whose top face is within reach.
     let lowest = ((hand_y - cfg.ledge_reach_below) / ts).ceil() as isize - 1;
     let highest = ((hand_y + cfg.ledge_reach_above) / ts).floor() as isize - 1;
 
     let ledge = (lowest..=highest).rev().find_map(|row| {
+        // The end of a floor made of small cells may lie short of the probe.
+        let col = (0..=reach)
+            .map(|step| center_col + side * step)
+            .find(|&col| tilemap.is_solid(col, row))?;
+        let wall_x = if side > 0 { col } else { col + 1 } as f32 * ts;
         let corner = Vec2::new(wall_x, (row + 1) as f32 * ts);
         let hang_pos =
             corner - Vec2::new(facing * cfg.ledge_hang_offset.x, cfg.ledge_hang_offset.y);
-        (tilemap.is_solid(col, row)
-            && !tilemap.is_solid(col, row + 1)
+        (!tilemap.is_solid(col, row + 1)
+            && !tilemap.is_solid(col - side, row)
             && !tilemap.is_solid(col - side, row + 1)
             && PlatformerBody::is_aabb_clear(tilemap, hang_pos, body.standing_half))
-        .then_some((row, corner, hang_pos))
+        .then_some((col, row, corner, hang_pos))
     });
-    let Some((row, corner, hang_pos)) = ledge else {
+    let Some((col, row, corner, hang_pos)) = ledge else {
         return;
     };
 
@@ -2062,6 +2067,54 @@ mod tests {
         assert_eq!(sim.body.ledge, LedgeState::None);
         assert!(sim.body.crouching);
         assert_clear(&sim);
+    }
+
+    #[test]
+    fn ledge_grabs_find_the_end_of_a_thin_floor_between_small_cells() {
+        // A floor two pixels thick that ends at `x = 64`.
+        let mut map = TileMap::new(64, 64, 2.0);
+        for col in 32..64 {
+            map.set(col, 32, TileKind::Solid);
+        }
+        let corner = Vec2::new(64.0, 66.0);
+        let grab = |x: f32| {
+            let body = PlatformerBody {
+                pos: Vec2::new(x, corner.y - 22.0),
+                ..default()
+            };
+            let mut sim = Sim::new(map.clone(), body);
+            sim.tick(&MoveInput::default());
+            sim.body
+        };
+        // Wherever the end is between the body and the reach of the hands.
+        for distance in [5.6, 6.5, 7.5, 8.4] {
+            let body = grab(corner.x - distance);
+            let LedgeState::Hanging { corner: held, .. } = body.ledge else {
+                panic!("no grab from {distance}");
+            };
+            assert_eq!(held, corner);
+            assert_eq!(body.pos, corner - Vec2::new(6.0, 22.0));
+        }
+        assert_eq!(grab(corner.x - 9.0).ledge, LedgeState::None);
+    }
+
+    #[test]
+    fn ledge_grabs_do_not_reach_through_a_floor() {
+        // The hands of a body under the floor reach over it.
+        let mut map = TileMap::new(64, 64, 2.0);
+        for col in 0..64 {
+            map.set(col, 32, TileKind::Solid);
+        }
+        let mut sim = Sim::new(
+            map,
+            PlatformerBody {
+                pos: Vec2::new(64.0, 30.0),
+                ..default()
+            },
+        );
+        sim.cfg.hand_offset_y = 36.0;
+        sim.cfg.ledge_hang_offset.y = 36.0;
+        assert!(!sim.tick(&MoveInput::default()).grabbed_ledge);
     }
 
     #[test]

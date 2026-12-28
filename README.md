@@ -13,7 +13,7 @@ A Bevy `0.20.1` library for 2D platformers. It holds only what does not depend o
 Games depend on a version tag, so a change here reaches a game only when the game moves to a new tag:
 
 ```toml
-platformer-core = { git = "<url of this repository>", tag = "v0.1.0" }
+platformer-core = { git = "<url of this repository>", tag = "v0.1.1" }
 ```
 
 To try local changes in a game before a new tag, add this to its `Cargo.toml` and do not commit it:
