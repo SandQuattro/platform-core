@@ -8,6 +8,7 @@ pub mod hot_reload;
 pub mod interact;
 pub mod json;
 pub mod ldtk;
+pub mod particles;
 pub mod physics;
 pub mod tiled;
 pub mod tilemap;
@@ -26,6 +27,7 @@ use crate::interact::{
     SceneActionEvent, clear_interact_inputs, dispatch_scene_actions, update_interactables,
     update_pickups, update_trigger_volumes,
 };
+use crate::particles::{DropLanded, move_debris, move_drops, wet_tiles, work_drips, work_stains};
 use crate::physics::{
     MovingPlatforms, PhysicsClock, PhysicsConfig, step_fixed_simulation, sync_tilemap_visuals,
 };
@@ -74,6 +76,7 @@ impl Plugin for PlatformerCorePlugin {
             .add_message::<PlayCutsceneEvent>()
             .add_message::<CutsceneFinishedEvent>()
             .add_message::<SceneActionEvent>()
+            .add_message::<DropLanded>()
             .configure_sets(
                 Update,
                 (
@@ -111,6 +114,11 @@ impl Plugin for PlatformerCorePlugin {
                         .in_set(CoreSystemSet::Cutscene),
                     (step_fixed_simulation, sync_tilemap_visuals)
                         .chain()
+                        .in_set(CoreSystemSet::Physics),
+                    (work_stains, work_drips, move_debris, move_drops, wet_tiles)
+                        .chain()
+                        .run_if(no_cutscene_playing)
+                        .after(step_fixed_simulation)
                         .in_set(CoreSystemSet::Physics),
                     update_platformer_camera.in_set(CoreSystemSet::Camera),
                 ),

@@ -410,7 +410,7 @@ fn stands_on_deck_only(body: &PlatformerBody, tilemap: &TileMap) -> bool {
 
 /// The highest deck crossed by feet that moved from `prev_feet` down to
 /// `pos.y`: its height and, for a moving platform, its id.
-fn find_deck<'a>(
+pub(crate) fn find_deck<'a>(
     tilemap: &TileMap,
     moving: &'a MovingPlatforms,
     pos: Vec2,
