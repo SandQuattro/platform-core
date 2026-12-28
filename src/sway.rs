@@ -37,7 +37,7 @@ pub struct Wind {
 
 impl Wind {
     /// How hard it blows at a place, in parts of a reach.
-    fn at(self, place: Vec2, seconds: f64) -> f32 {
+    pub(crate) fn at(self, place: Vec2, seconds: f64) -> f32 {
         let along = f64::from(place.x * self.strength.signum());
         let way = (seconds * f64::from(self.speed) - along) / GUST * std::f64::consts::TAU;
         // The second wave is out of step, so that no two gusts are alike.
@@ -125,25 +125,46 @@ pub struct Shock {
     pub strength: f32,
 }
 
+/// The shocks on their way outwards, and how far each of them has come.
+#[derive(Default)]
+pub struct Fronts(Vec<(Shock, f32)>);
+
+impl Fronts {
+    pub fn start(&mut self, shocks: &mut MessageReader<Shock>) {
+        self.0.extend(shocks.read().map(|&shock| (shock, 0.0)));
+    }
+
+    /// The shocks that come to an area within `dt`, with the distance to them.
+    pub fn at(&self, area: Rect, dt: f32) -> impl Iterator<Item = (&Shock, f32)> {
+        self.0.iter().filter_map(move |(shock, from)| {
+            let nearest = shock.at.clamp(area.min, area.max);
+            let distance = nearest.distance(shock.at);
+            let front = *from..from + SHOCK_SPEED * dt;
+            (front.contains(&distance) && distance < shock.radius).then_some((shock, distance))
+        })
+    }
+
+    pub fn run(&mut self, dt: f32) {
+        self.0.retain_mut(|(shock, from)| {
+            *from += SHOCK_SPEED * dt;
+            *from < shock.radius
+        });
+    }
+}
+
 pub(crate) fn sway(
     time: Res<Time>,
     wind: Res<Wind>,
     mut shocks: MessageReader<Shock>,
-    // The shocks on their way, and how far each of them has come.
-    mut running: Local<Vec<(Shock, f32)>>,
+    mut fronts: Local<Fronts>,
     bodies: Query<&PlatformerBody>,
     mut sways: Query<&mut Sway>,
 ) {
     let dt = time.delta_secs().min(MAX_DT);
-    running.extend(shocks.read().map(|&shock| (shock, 0.0)));
+    fronts.start(&mut shocks);
     for mut sway in &mut sways {
-        for (shock, from) in &running {
-            let nearest = shock.at.clamp(sway.area.min, sway.area.max);
-            let distance = nearest.distance(shock.at);
-            let front = *from..from + SHOCK_SPEED * dt;
-            if front.contains(&distance) && distance < shock.radius {
-                sway.hit(shock, distance);
-            }
+        for (shock, distance) in fronts.at(sway.area, dt) {
+            sway.hit(shock, distance);
         }
         let touch = bodies
             .iter()
@@ -153,10 +174,7 @@ pub(crate) fn sway(
         let wind = wind.at(sway.area.center(), time.elapsed_secs_f64());
         sway.step(touch + wind, dt);
     }
-    running.retain_mut(|(shock, from)| {
-        *from += SHOCK_SPEED * dt;
-        *from < shock.radius
-    });
+    fronts.run(dt);
 }
 
 #[cfg(test)]

@@ -36,6 +36,8 @@ pub struct PhysicsClock {
     pub accumulator: f32,
     /// Substeps one frame may run; time beyond them is dropped.
     pub max_substeps: u32,
+    /// Substeps this frame has run.
+    pub substeps: u32,
 }
 
 impl Default for PhysicsClock {
@@ -44,6 +46,7 @@ impl Default for PhysicsClock {
             fixed_dt: 1.0 / 60.0,
             accumulator: 0.0,
             max_substeps: 6,
+            substeps: 0,
         }
     }
 }
@@ -186,6 +189,9 @@ pub struct PlatformerBody {
     pub drop_through_timer: f32,
     pub ledge_cooldown: f32,
     pub ledge: LedgeState,
+    /// Something carries the body, such as a rope. Only that moves it then, and it
+    /// takes the waiting button edges.
+    pub held: bool,
     /// Button edges waiting for the next fixed substep.
     pub pending_jump: bool,
     pub pending_up: bool,
@@ -213,6 +219,7 @@ impl Default for PlatformerBody {
             drop_through_timer: 0.0,
             ledge_cooldown: 0.0,
             ledge: LedgeState::None,
+            held: false,
             pending_jump: false,
             pending_up: false,
             pending_roll: false,
@@ -457,6 +464,9 @@ pub fn step_body(
     dt: f32,
     consume_edges: bool,
 ) -> MoveResult {
+    if body.held {
+        return MoveResult::default();
+    }
     let mut input = input.clone();
     input.jump_just_pressed = consume_edges && (input.jump_just_pressed || body.pending_jump);
     input.roll_just_pressed = consume_edges && (input.roll_just_pressed || body.pending_roll);
@@ -977,6 +987,7 @@ pub fn step_fixed_simulation(
     for (_, _, mut result, _, _) in &mut bodies {
         *result = MoveResult::default();
     }
+    clock.substeps = 0;
 
     if cutscene.is_some_and(|c| c.is_active() || c.ended_this_frame) {
         for (mut body, mut input, ..) in &mut bodies {
@@ -1004,6 +1015,7 @@ pub fn step_fixed_simulation(
         let remainder = clock.accumulator - substeps as f32 * clock.fixed_dt;
         // Time beyond the substep cap is dropped instead of piling up.
         clock.accumulator = remainder.min(clock.fixed_dt);
+        clock.substeps = substeps;
 
         for substep in 0..substeps {
             if !elevators.is_empty() {

@@ -10,6 +10,7 @@ pub mod json;
 pub mod ldtk;
 pub mod particles;
 pub mod physics;
+pub mod rope;
 pub mod sway;
 pub mod tiled;
 pub mod tilemap;
@@ -32,6 +33,7 @@ use crate::particles::{DropLanded, move_debris, move_drops, wet_tiles, work_drip
 use crate::physics::{
     MovingPlatforms, PhysicsClock, PhysicsConfig, step_fixed_simulation, sync_tilemap_visuals,
 };
+use crate::rope::swing_ropes;
 use crate::sway::{Shock, Wind, sway};
 use crate::tilemap::TileMapDirty;
 
@@ -120,9 +122,13 @@ impl Plugin for PlatformerCorePlugin {
                         .chain()
                         .in_set(CoreSystemSet::Physics),
                     (
-                        sway,
-                        (work_stains, work_drips, move_debris, move_drops, wet_tiles).chain(),
+                        swing_ropes,
+                        (
+                            sway,
+                            (work_stains, work_drips, move_debris, move_drops, wet_tiles).chain(),
+                        ),
                     )
+                        .chain()
                         .run_if(no_cutscene_playing)
                         .after(step_fixed_simulation)
                         .in_set(CoreSystemSet::Physics),
