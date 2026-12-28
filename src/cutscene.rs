@@ -16,6 +16,7 @@ use crate::assets::{PngAssetCache, decode_png_bytes};
 use crate::camera::{CameraRig, resolve_viewport_size};
 use crate::curve::sample_curve;
 use crate::json::{JsonError, JsonValue, parse_json};
+use crate::sound::load_wav;
 
 /// Requests playback of a cutscene from the [`CutsceneLibrary`].
 #[derive(Message, Debug, Clone)]
@@ -581,67 +582,6 @@ fn is_empty_triangle(corners: [Vec2; 3], points: &[Vec2], remaining: &[usize]) -
     })
 }
 
-/// Checks that `bytes` is a PCM WAV that playback can decode.
-///
-/// Bevy unwraps the decoder of an [`AudioSource`], so anything `hound` rejects
-/// would panic. Chunks are walked the way `hound` walks them: it skips no pad
-/// byte after an odd-sized chunk.
-pub fn validate_pcm_wav(bytes: &[u8]) -> Result<(), String> {
-    if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return Err("not a RIFF WAVE file".to_owned());
-    }
-    let mut rest = &bytes[12..];
-    let mut block_align = None;
-    loop {
-        let Some((header, body)) = rest.split_at_checked(8) else {
-            return Err("no `data` chunk".to_owned());
-        };
-        let len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
-        let Some((chunk, next)) = body.split_at_checked(len) else {
-            return Err("a chunk is longer than the file".to_owned());
-        };
-        match &header[..4] {
-            b"fmt " => block_align = Some(validate_fmt_chunk(chunk)?),
-            b"fact" if len != 4 => return Err(format!("`fact` chunk of {len} bytes")),
-            b"data" => {
-                let Some(align) = block_align else {
-                    return Err("`data` precedes `fmt `".to_owned());
-                };
-                if len == 0 || !len.is_multiple_of(align) {
-                    return Err(format!("`data` holds {len} bytes, not whole frames"));
-                }
-                return Ok(());
-            }
-            _ => {}
-        }
-        rest = next;
-    }
-}
-
-/// Returns the frame size in bytes.
-fn validate_fmt_chunk(chunk: &[u8]) -> Result<usize, String> {
-    if !matches!(chunk.len(), 16 | 18 | 40) {
-        return Err(format!("`fmt ` chunk of {} bytes", chunk.len()));
-    }
-    let short = |at: usize| u16::from_le_bytes([chunk[at], chunk[at + 1]]);
-    let long = |at: usize| u32::from(short(at)) | (u32::from(short(at + 2)) << 16);
-    let (format, channels, rate) = (short(0), short(2), long(4));
-    let (byte_rate, block_align, bits) = (long(8), short(12), short(14));
-    if format != 1 {
-        return Err(format!("audio format {format} is not PCM"));
-    }
-    if !(1..=2).contains(&channels) || !(8_000..=96_000).contains(&rate) || !matches!(bits, 8 | 16)
-    {
-        return Err(format!(
-            "unsupported layout: {channels} channels, {rate} Hz, {bits} bits"
-        ));
-    }
-    if block_align != channels * (bits / 8) || byte_rate != rate * u32::from(block_align) {
-        return Err("inconsistent block align or byte rate".to_owned());
-    }
-    Ok(usize::from(block_align))
-}
-
 /// The part of `line` typed by `elapsed`, in whole characters.
 fn typed_text(line: &DialogueLine, elapsed: f32) -> String {
     // A negative count saturates to zero.
@@ -708,13 +648,8 @@ pub fn start_cutscene_director(
 
 /// Loads a cue. A broken file is reported and stays silent.
 fn load_sfx(path: &Path, audio: Option<&mut Assets<AudioSource>>) -> Option<Handle<AudioSource>> {
-    let bytes = std::fs::read(path)
-        .map_err(|err| err.to_string())
-        .and_then(|bytes| validate_pcm_wav(&bytes).map(|()| bytes));
-    match bytes {
-        Ok(bytes) => Some(audio?.add(AudioSource {
-            bytes: bytes.into(),
-        })),
+    match load_wav(path) {
+        Ok(sound) => Some(audio?.add(sound)),
         Err(err) => {
             warn!("skipping cutscene sound {}: {err}", path.display());
             None
@@ -1139,7 +1074,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use bevy::audio::Decodable;
+    use crate::sound::tests::wav;
     use bevy::ecs::message::Messages;
 
     /// A binary fraction, so elapsed time stays exact in `f32`.
@@ -1541,201 +1476,6 @@ mod tests {
             (7.0, 3.0),
         ]);
         assert_eq!(triangulate_polygon(&tangled), None);
-    }
-
-    // --- WAV ---------------------------------------------------------------
-
-    fn chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
-        let mut out = id.to_vec();
-        out.extend((body.len() as u32).to_le_bytes());
-        out.extend(body);
-        out
-    }
-
-    fn riff(chunks: &[Vec<u8>]) -> Vec<u8> {
-        let body: Vec<u8> = chunks.concat();
-        let mut out = b"RIFF".to_vec();
-        out.extend((body.len() as u32 + 4).to_le_bytes());
-        out.extend(b"WAVE");
-        out.extend(body);
-        out
-    }
-
-    /// A `fmt ` body; fields are format, channels, rate, byte rate, block
-    /// align and bits.
-    fn fmt_body(
-        format: u16,
-        channels: u16,
-        rate: u32,
-        byte_rate: u32,
-        align: u16,
-        bits: u16,
-    ) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend(format.to_le_bytes());
-        out.extend(channels.to_le_bytes());
-        out.extend(rate.to_le_bytes());
-        out.extend(byte_rate.to_le_bytes());
-        out.extend(align.to_le_bytes());
-        out.extend(bits.to_le_bytes());
-        out
-    }
-
-    /// A canonical `fmt ` body padded to `size` bytes.
-    fn pcm(channels: u16, rate: u32, bits: u16, size: usize) -> Vec<u8> {
-        let align = channels * (bits / 8);
-        let mut body = fmt_body(1, channels, rate, rate * u32::from(align), align, bits);
-        body.resize(size, 0);
-        body
-    }
-
-    fn wav(channels: u16, bits: u16) -> Vec<u8> {
-        riff(&[
-            chunk(b"fmt ", &pcm(channels, 22_050, bits, 16)),
-            chunk(b"data", &[0; 16]),
-        ])
-    }
-
-    /// Runs the decoder that playback uses; it panics on a file hound rejects.
-    fn decode(bytes: &[u8]) -> usize {
-        let source = AudioSource {
-            bytes: bytes.to_vec().into(),
-        };
-        let mut samples = 0;
-        for _ in source.decoder().by_ref().take(1024) {
-            samples += 1;
-        }
-        samples
-    }
-
-    #[test]
-    fn accepts_pcm_wav_that_playback_can_decode() {
-        for channels in [1, 2] {
-            for bits in [8, 16] {
-                let bytes = wav(channels, bits);
-                assert_eq!(validate_pcm_wav(&bytes), Ok(()), "{channels}ch {bits}bit");
-                assert_eq!(decode(&bytes), 16 / usize::from(bits / 8));
-            }
-        }
-        let data = chunk(b"data", &[0; 4]);
-        for bytes in [
-            riff(&[chunk(b"fmt ", &pcm(1, 8_000, 16, 18)), data.clone()]),
-            riff(&[chunk(b"fmt ", &pcm(2, 96_000, 16, 40)), data.clone()]),
-            riff(&[
-                chunk(b"LIST", &[0; 6]),
-                chunk(b"fmt ", &pcm(1, 22_050, 16, 16)),
-                chunk(b"fact", &[0; 4]),
-                chunk(b"junk", &[0; 3]),
-                data.clone(),
-            ]),
-        ] {
-            assert_eq!(validate_pcm_wav(&bytes), Ok(()));
-            assert_eq!(decode(&bytes), 2);
-        }
-    }
-
-    #[test]
-    fn rejects_wav_that_playback_cannot_decode() {
-        let fmt = chunk(b"fmt ", &pcm(1, 22_050, 16, 16));
-        let data = chunk(b"data", &[0; 4]);
-        let with_fmt = |body: Vec<u8>| riff(&[chunk(b"fmt ", &body), data.clone()]);
-        let mut wrong_magic = wav(1, 16);
-        wrong_magic[0] = b'X';
-        let mut wrong_tag = wav(1, 16);
-        wrong_tag[8] = b'X';
-        let mut truncated = wav(1, 16);
-        truncated.pop();
-        let mut huge_chunk = riff(&[chunk(b"junk", &[]), fmt.clone(), data.clone()]);
-        huge_chunk[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
-        for (name, bytes) in [
-            ("empty", Vec::new()),
-            ("short header", b"RIFF\0\0\0\0WAV".to_vec()),
-            ("no RIFF", wrong_magic),
-            ("no WAVE", wrong_tag),
-            ("fmt size 14", with_fmt(pcm(1, 22_050, 16, 14))),
-            ("fmt size 17", with_fmt(pcm(1, 22_050, 16, 17))),
-            (
-                "float format",
-                with_fmt(fmt_body(3, 1, 22_050, 44_100, 2, 16)),
-            ),
-            ("no channels", with_fmt(fmt_body(1, 0, 22_050, 0, 0, 16))),
-            (
-                "3 channels",
-                with_fmt(fmt_body(1, 3, 22_050, 132_300, 6, 16)),
-            ),
-            ("slow rate", with_fmt(pcm(1, 7_999, 16, 16))),
-            ("fast rate", with_fmt(pcm(1, 96_001, 16, 16))),
-            ("24 bit", with_fmt(pcm(1, 22_050, 24, 16))),
-            ("12 bit", with_fmt(fmt_body(1, 1, 22_050, 22_050, 1, 12))),
-            (
-                "block align",
-                with_fmt(fmt_body(1, 1, 22_050, 88_200, 4, 16)),
-            ),
-            ("byte rate", with_fmt(fmt_body(1, 1, 22_050, 44_101, 2, 16))),
-            ("short fmt", riff(&[chunk(b"fmt ", &[1, 0])])),
-            ("data first", riff(&[data.clone(), fmt.clone()])),
-            ("no data", riff(std::slice::from_ref(&fmt))),
-            ("empty data", riff(&[fmt.clone(), chunk(b"data", &[])])),
-            ("truncated data", truncated),
-            (
-                "half frame",
-                riff(&[
-                    chunk(b"fmt ", &pcm(2, 22_050, 16, 16)),
-                    chunk(b"data", &[0; 6]),
-                ]),
-            ),
-            (
-                "fact size",
-                riff(&[fmt.clone(), chunk(b"fact", &[0; 8]), data.clone()]),
-            ),
-            ("huge chunk", huge_chunk),
-            (
-                // hound skips no pad byte after an odd chunk, so it loses its place.
-                "padded odd chunk",
-                riff(&[
-                    fmt.clone(),
-                    [chunk(b"junk", &[0; 3]), vec![0]].concat(),
-                    data.clone(),
-                ]),
-            ),
-        ] {
-            assert!(validate_pcm_wav(&bytes).is_err(), "accepted {name}");
-        }
-    }
-
-    #[test]
-    fn whatever_it_accepts_decodes_without_panicking() {
-        let base = riff(&[
-            chunk(b"fmt ", &pcm(2, 22_050, 16, 18)),
-            chunk(b"fact", &[2, 0, 0, 0]),
-            chunk(b"data", &[0; 8]),
-        ]);
-        assert_eq!(validate_pcm_wav(&base), Ok(()));
-        let mut variants: Vec<Vec<u8>> = (0..base.len()).map(|len| base[..len].to_vec()).collect();
-        for i in 0..base.len() {
-            for value in [
-                0,
-                1,
-                2,
-                4,
-                8,
-                16,
-                18,
-                40,
-                0x7f,
-                0xff,
-                base[i].wrapping_add(1),
-            ] {
-                let mut mutated = base.clone();
-                mutated[i] = value;
-                variants.push(mutated);
-            }
-        }
-        for bytes in variants {
-            if validate_pcm_wav(&bytes).is_ok() {
-                decode(&bytes);
-            }
-        }
     }
 
     // --- director ----------------------------------------------------------

@@ -11,6 +11,7 @@ pub mod ldtk;
 pub mod particles;
 pub mod physics;
 pub mod rope;
+pub mod sound;
 pub mod sway;
 pub mod tiled;
 pub mod tilemap;
@@ -34,6 +35,7 @@ use crate::physics::{
     MovingPlatforms, PhysicsClock, PhysicsConfig, step_fixed_simulation, sync_tilemap_visuals,
 };
 use crate::rope::swing_ropes;
+use crate::sound::{Hearing, PlaySound, hum, play_sounds};
 use crate::sway::{Shock, Wind, sway};
 use crate::tilemap::TileMapDirty;
 
@@ -75,6 +77,7 @@ impl Plugin for PlatformerCorePlugin {
             .init_resource::<CutsceneDirector>()
             .init_resource::<CutsceneInput>()
             .init_resource::<HotReloadWatcher>()
+            .init_resource::<Hearing>()
             .add_message::<ReloadEvent>()
             .add_message::<PickupEvent>()
             .add_message::<DoorLockedEvent>()
@@ -83,6 +86,7 @@ impl Plugin for PlatformerCorePlugin {
             .add_message::<SceneActionEvent>()
             .add_message::<DropLanded>()
             .add_message::<Shock>()
+            .add_message::<PlaySound>()
             .configure_sets(
                 Update,
                 (
@@ -133,6 +137,7 @@ impl Plugin for PlatformerCorePlugin {
                         .after(step_fixed_simulation)
                         .in_set(CoreSystemSet::Physics),
                     update_platformer_camera.in_set(CoreSystemSet::Camera),
+                    (play_sounds, hum).after(CoreSystemSet::Camera),
                 ),
             );
     }
