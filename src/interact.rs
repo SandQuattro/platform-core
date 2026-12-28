@@ -827,6 +827,7 @@ pub fn update_interactables(
                     body.on_ladder = false;
                     body.on_moving_platform = None;
                     body.grounded = false;
+                    body.fallen = 0.0;
                 }
             }
         }
@@ -1918,6 +1919,10 @@ mod tests {
             .get_mut::<PlatformerBody>(player)
             .unwrap()
             .on_ladder = true;
+        app.world_mut()
+            .get_mut::<PlatformerBody>(player)
+            .unwrap()
+            .fallen = 50.0;
         press(&mut app, player);
         // Run alone, so that physics does not move the body afterwards.
         app.world_mut()
@@ -1926,6 +1931,7 @@ mod tests {
         let moved = body(&app, player);
         assert_eq!((moved.pos, moved.vel), (Vec2::new(280.0, 16.0), Vec2::ZERO));
         assert!(!moved.on_ladder && moved.ledge == crate::physics::LedgeState::None);
+        assert_eq!(moved.fallen, 0.0);
     }
 
     #[test]

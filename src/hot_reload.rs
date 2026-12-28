@@ -520,6 +520,7 @@ fn place(body: &PlatformerBody, tilemap: &TileMap, spawns: &[Vec2]) -> Option<Pl
         body.pos = nearest_floor(tilemap, body.pos, |pos| fits(pos, half))
             .or_else(|| spawns.iter().copied().find(|&spawn| fits(spawn, half)))?;
         body.vel = Vec2::ZERO;
+        body.fallen = 0.0;
         body.grounded = false;
         body.on_ladder = false;
     }

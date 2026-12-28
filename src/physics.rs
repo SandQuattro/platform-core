@@ -92,6 +92,9 @@ pub struct PhysicsConfig {
     pub ladder_top_hop: f32,
     pub roll_speed: f32,
     pub roll_duration: f32,
+    /// A landing this far below the top of the flight turns into a roll, if
+    /// there is room for it. Infinite by default, so none does.
+    pub landing_roll_drop: f32,
     pub ledge_grab_enabled: bool,
     pub hand_offset_y: f32,
     pub ledge_probe_x: f32,
@@ -122,6 +125,7 @@ impl Default for PhysicsConfig {
             ladder_top_hop: 90.0,
             roll_speed: 155.0,
             roll_duration: 0.32,
+            landing_roll_drop: f32::INFINITY,
             ledge_grab_enabled: true,
             hand_offset_y: 22.0,
             ledge_probe_x: 3.0,
@@ -189,6 +193,8 @@ pub struct PlatformerBody {
     pub drop_through_timer: f32,
     pub ledge_cooldown: f32,
     pub ledge: LedgeState,
+    /// How far the feet are below the top of the flight.
+    pub fallen: f32,
     /// Something carries the body, such as a rope. Only that moves it then, and it
     /// takes the waiting button edges.
     pub held: bool,
@@ -219,6 +225,7 @@ impl Default for PlatformerBody {
             drop_through_timer: 0.0,
             ledge_cooldown: 0.0,
             ledge: LedgeState::None,
+            fallen: 0.0,
             held: false,
             pending_jump: false,
             pending_up: false,
@@ -464,6 +471,10 @@ pub fn step_body(
     dt: f32,
     consume_edges: bool,
 ) -> MoveResult {
+    let prev_feet = body.pos.y;
+    if body.grounded || body.on_ladder || body.held || body.ledge != LedgeState::None {
+        body.fallen = 0.0;
+    }
     if body.held {
         return MoveResult::default();
     }
@@ -495,6 +506,15 @@ pub fn step_body(
         }
         LedgeState::Hanging { .. } => step_hanging(body, &input, cfg, tilemap, &mut result),
         LedgeState::Climbing { .. } => step_climbing(body, tilemap, dt, &mut result),
+    }
+    body.fallen = (body.fallen + prev_feet - body.pos.y).max(0.0);
+    // A jump that waits for the landing starts with the next step.
+    if result.landed
+        && body.fallen >= cfg.landing_roll_drop
+        && body.jump_buffer_timer <= dt
+        && has_room_to_roll(body, &input, cfg, tilemap)
+    {
+        start_roll(body, cfg);
     }
     result.touched_hazard = overlapped_cells(tilemap, body.pos, body.active_half())
         .any(|(col, row)| tilemap.is_hazard(col, row));
@@ -620,6 +640,55 @@ fn step_locomotion(
     result
 }
 
+fn start_roll(body: &mut PlatformerBody, cfg: &PhysicsConfig) {
+    body.rolling = true;
+    body.roll_timer = cfg.roll_duration;
+    // A roll ends crouched, then the body stands up if it can.
+    body.crouching = true;
+}
+
+/// True when a body can roll on from here, brake and stand up. Only on purpose,
+/// with a held direction, it goes over an edge or into a hazard.
+fn has_room_to_roll(
+    body: &PlatformerBody,
+    input: &MoveInput,
+    cfg: &PhysicsConfig,
+    tilemap: &TileMap,
+) -> bool {
+    let (ts, half) = (tilemap.tile_size, body.standing_half);
+    let length = cfg.roll_speed * (cfg.roll_duration + 0.5 * cfg.roll_speed / cfg.ground_decel);
+    // A body that hardly brakes goes on to the end of the map.
+    let length = length.min(tilemap.world_size().x);
+    let middle = body.pos + Vec2::new(0.5 * body.facing * length, 0.0);
+    let swept = Vec2::new(half.x + 0.5 * length, half.y);
+    if !PlatformerBody::is_aabb_clear(tilemap, middle, swept) {
+        return false;
+    }
+    if input.move_x != 0.0 {
+        return true;
+    }
+    if overlapped_cells(tilemap, middle, swept).any(|(col, row)| tilemap.is_hazard(col, row)) {
+        return false;
+    }
+    let Some(row) = row_under_feet(tilemap, body.pos.y) else {
+        return false;
+    };
+    let holds = |col: isize| {
+        tilemap.is_solid(col, row)
+            || tilemap.is_one_way(col, row)
+            || is_ladder_top(tilemap, col, row)
+    };
+    // The body can fall only where its rear leaves a cell.
+    let rear = body.pos.x - body.facing * half.x;
+    let end = rear + body.facing * length;
+    let first = (rear.min(end) / ts).ceil() as isize;
+    let last = (rear.max(end) / ts).floor() as isize;
+    (first..=last).all(|line| {
+        let x = line as f32 * ts + body.facing * (half.x + SKIN);
+        span(x - half.x, x + half.x, ts).any(holds)
+    })
+}
+
 /// Starts and ends rolls and crouches, never standing up into a ceiling.
 fn update_posture(
     body: &mut PlatformerBody,
@@ -631,10 +700,7 @@ fn update_posture(
         body.rolling = false;
     }
     if input.roll_just_pressed && body.grounded && !body.rolling {
-        body.rolling = true;
-        body.roll_timer = cfg.roll_duration;
-        // A roll ends crouched; the check below stands the body up if it can.
-        body.crouching = true;
+        start_roll(body, cfg);
     }
     if body.rolling {
         return;
@@ -1588,6 +1654,176 @@ mod tests {
         assert!(sim.body.rolling);
         assert!(sim.tick(&jump(0.0)).jumped);
         assert!(!sim.body.rolling && !sim.body.crouching);
+    }
+
+    /// Falls from `drop` over the floor of `map` until it lands.
+    fn fall(map: TileMap, x: f32, drop: f32, input: &MoveInput) -> Sim {
+        let mut body = standing(x, FLOOR + drop);
+        body.grounded = false;
+        let mut sim = Sim::new(map, body);
+        sim.cfg.landing_roll_drop = 40.0;
+        let landed = (0..120).any(|_| sim.tick(input).landed);
+        assert!(landed, "still at {}", sim.body.pos);
+        sim
+    }
+
+    #[test]
+    fn a_long_fall_ends_in_a_roll() {
+        let still = MoveInput::default();
+        assert!(!fall(open_floor(), 40.0, 38.0, &still).body.rolling);
+
+        let mut sim = fall(open_floor(), 40.0, 42.0, &still);
+        assert!(sim.body.rolling);
+        sim.run(30, &still);
+        assert!(!sim.body.rolling && !sim.body.crouching);
+        assert!(sim.body.pos.x > 40.0 + 45.0);
+    }
+
+    #[test]
+    fn a_jump_asked_for_before_the_landing_comes_instead_of_the_roll() {
+        for wait in 0..30 {
+            let mut body = standing(40.0, FLOOR + 42.0);
+            body.grounded = false;
+            let mut sim = Sim::new(open_floor(), body);
+            sim.cfg.landing_roll_drop = 40.0;
+            sim.run(wait, &jump_held());
+            let (mut jumped, mut rolled) = (false, false);
+            for tick in 0..30 {
+                let input = if tick == 0 { jump(0.0) } else { jump_held() };
+                let is_early = !sim.body.grounded;
+                jumped |= sim.tick(&input).jumped;
+                rolled |= is_early && sim.body.rolling;
+            }
+            assert!(jumped != rolled, "{wait}: {jumped} {rolled}");
+        }
+    }
+
+    #[test]
+    fn a_body_put_somewhere_else_did_not_fall() {
+        let mut sim = Sim::new(open_floor(), standing(40.0, FLOOR + 80.0));
+        sim.cfg.landing_roll_drop = 40.0;
+        sim.tick(&MoveInput::default());
+        sim.body.pos.y = FLOOR + 2.0;
+        sim.body.grounded = false;
+        assert!(sim.run(20, &MoveInput::default()).landed);
+        assert_near(sim.body.pos.x, 40.0);
+    }
+
+    #[test]
+    fn a_roll_after_a_fall_never_leaves_the_floor_by_itself() {
+        for floor in [
+            "#######.............",
+            "####.###############",
+            "#####.##############",
+            "####..##############",
+            "#######-H.##########",
+        ] {
+            let mirrored: String = floor.chars().rev().collect();
+            for (floor, facing) in [(floor, 1.0), (&mirrored, -1.0)] {
+                let empty = "....................";
+                let map = grid(&[empty, empty, empty, empty, floor]);
+                let width = map.world_size().x;
+                for start in 10..=68 {
+                    let x = if facing > 0.0 {
+                        start as f32
+                    } else {
+                        width - start as f32
+                    };
+                    let mut body = standing(x, FLOOR + 42.0);
+                    (body.grounded, body.facing) = (false, facing);
+                    let mut sim = Sim::new(map.clone(), body);
+                    sim.cfg.landing_roll_drop = 40.0;
+                    sim.run(90, &MoveInput::default());
+                    let end = sim.body.pos;
+                    assert!((end.y - FLOOR).abs() < 0.1, "{floor} from {x}: {end}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_fall_is_as_long_as_the_way_down_from_its_top() {
+        let map = grid(&[
+            "....................",
+            "....................",
+            "....................",
+            "####................",
+            "....................",
+            "####################",
+        ]);
+        // Two cells down, or a jump of 29 more.
+        for (first, drop, rolls) in [
+            (hold(1.0, 0.0), 2.0 * TS, true),
+            (hold(1.0, 0.0), 2.0 * TS + 1.0, false),
+            (jump(0.0), 2.0 * TS + 25.0, true),
+            (jump(0.0), 2.0 * TS + 31.0, false),
+        ] {
+            let mut sim = Sim::new(map.clone(), standing(56.0, FLOOR + 2.0 * TS));
+            sim.cfg.landing_roll_drop = drop;
+            sim.tick(&first);
+            let ahead = MoveInput {
+                jump_held: true,
+                ..hold(1.0, 0.0)
+            };
+            while sim.body.pos.y > FLOOR + 1.0 {
+                sim.tick(&ahead);
+            }
+            assert_eq!(sim.body.rolling, rolls, "{}", sim.body.pos);
+        }
+    }
+
+    #[test]
+    fn a_long_fall_ends_in_a_roll_only_where_there_is_room() {
+        let (still, ahead) = (MoveInput::default(), hold(1.0, 0.0));
+        let floor = |last: &str| grid(&["............", "............", "............", last]);
+        let wall = grid(&[
+            "............",
+            "............",
+            ".....#......",
+            "############",
+        ]);
+        assert!(!fall(wall.clone(), 40.0, 42.0, &still).body.rolling);
+        assert!(!fall(wall, 40.0, 42.0, &ahead).body.rolling);
+
+        // Over an edge only on purpose.
+        assert!(!fall(floor("####........"), 40.0, 42.0, &still).body.rolling);
+        assert!(fall(floor("####........"), 30.0, 42.0, &ahead).body.rolling);
+        let spikes = grid(&[
+            "............",
+            "............",
+            ".....^......",
+            "############",
+        ]);
+        assert!(!fall(spikes.clone(), 40.0, 42.0, &still).body.rolling);
+        assert!(fall(spikes, 40.0, 42.0, &ahead).body.rolling);
+
+        // Not to a place where the body cannot stand up.
+        let mut low = TileMap::new(80, 30, 4.0);
+        for col in 0..80 {
+            low.set(col, 0, TileKind::Solid);
+            low.set(
+                col,
+                6,
+                if col < 20 {
+                    TileKind::Empty
+                } else {
+                    TileKind::Solid
+                },
+            );
+        }
+        let mut body = standing(60.0, 4.0 + SKIN + 42.0);
+        body.grounded = false;
+        let mut sim = Sim::new(low, body);
+        sim.cfg.landing_roll_drop = 40.0;
+        assert!(sim.run(60, &still).landed && !sim.body.rolling);
+
+        // A body that never brakes has no room anywhere.
+        let mut body = standing(40.0, FLOOR + 42.0);
+        body.grounded = false;
+        let mut sim = Sim::new(open_floor(), body);
+        (sim.cfg.landing_roll_drop, sim.cfg.ground_decel) = (40.0, 0.0);
+        assert!(sim.run(60, &still).landed && !sim.body.rolling);
+        assert!(fall(floor("####---H####"), 40.0, 42.0, &still).body.rolling);
     }
 
     #[test]
