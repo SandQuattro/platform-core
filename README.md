@@ -6,7 +6,7 @@ A Bevy `0.20.1` library for 2D platformers. It holds only what does not depend o
 - deterministic 60 Hz tile physics: ledge grab and climb-up, ladders, one-way and moving decks, crouch, and roll by key or at the end of a long fall;
 - debris, torn parts and drops of a liquid that bounce, splash, wet the tiles and drip from wet ceilings;
 - leaves and grass that sway in the wind, when a body goes through them and after a shock;
-- ropes that hang from their pins, swing, can be cut, and carry a body that climbs, swings itself and slides down a slope;
+- ropes that hang from their pins, swing, can be cut, and carry a body that climbs, swings itself and slides down a slope, with chosen points that land on floors, for decks of bridges;
 - smooth-follow and room-snap cameras;
 - pickups, switches, locked doors, elevators, teleporters and triggers;
 - data-driven cutscenes and hot reload of maps, cutscenes and images.
@@ -16,7 +16,7 @@ A Bevy `0.20.1` library for 2D platformers. It holds only what does not depend o
 Games depend on a version tag, so a change here reaches a game only when the game moves to a new tag:
 
 ```toml
-platformer-core = { git = "<url of this repository>", tag = "v0.6.0" }
+platformer-core = { git = "<url of this repository>", tag = "v0.7.0" }
 ```
 
 To try local changes in a game before a new tag, add this to its `Cargo.toml` and do not commit it:

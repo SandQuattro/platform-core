@@ -65,6 +65,8 @@ pub struct Point {
     before: Vec2,
     vel: Vec2,
     pinned: bool,
+    /// Lands on floors, also while it hangs.
+    lands: bool,
     /// How much heavier a body makes it.
     load: f32,
     /// Seconds until it vanishes, once nothing holds it.
@@ -179,6 +181,7 @@ impl Rope {
                 before: pos,
                 vel: Vec2::ZERO,
                 pinned,
+                lands: false,
                 load: 0.0,
                 left: None,
             })
@@ -194,6 +197,15 @@ impl Rope {
         let mut rope = Self { points, links };
         rope.find_loose();
         rope
+    }
+
+    /// Lets some points land on floors, for a net with something solid in it. Ropes hang
+    /// in front of the walls and floors, and only their loose parts land.
+    pub fn landing(mut self, points: impl IntoIterator<Item = usize>) -> Self {
+        for number in points {
+            self.points[number].lands = true;
+        }
+        self
     }
 
     pub fn points(&self) -> &[Point] {
@@ -459,14 +471,15 @@ impl Rope {
         self.points[b].pos -= shift * ease[1];
     }
 
-    /// Loose points land on floors and vanish later. A point inside a wall came from
-    /// a rope in front of it and falls on.
-    fn drop_loose(&mut self, map: &TileMap, dt: f32) {
+    /// Points land on floors, and loose ones vanish later. A point inside a wall came
+    /// from a rope in front of it and falls on.
+    fn land(&mut self, map: &TileMap, dt: f32) {
         for point in &mut self.points {
-            let Some(left) = &mut point.left else {
+            if let Some(left) = &mut point.left {
+                *left -= dt;
+            } else if !point.lands || point.pinned {
                 continue;
-            };
-            *left -= dt;
+            }
             let foot = Vec2::new(0.0, POINT_HALF.y);
             let start = point.before - foot;
             if !PlatformerBody::is_aabb_clear(map, start, POINT_HALF) {
@@ -500,7 +513,9 @@ impl Rope {
             for (shock, distance) in fronts.at(area, dt) {
                 let away = (point.pos - shock.at).normalize_or(Vec2::Y);
                 let part = shock.strength * (1.0 - distance / shock.radius);
-                point.vel += away * part * SHOCK_KICK;
+                // A point that flies ahead of the shock is not pushed again.
+                let missing = part * SHOCK_KICK - point.vel.dot(away);
+                point.vel += away * missing.max(0.0);
             }
         }
     }
@@ -764,7 +779,7 @@ pub fn swing_ropes(
                 wind: &|place| wind.at(place, seconds) * blow,
                 pushes: &pushes.map(|&(_, push)| push).collect::<Vec<_>>(),
             });
-            rope.drop_loose(map, dt);
+            rope.land(map, dt);
         }
         fronts.run(dt);
 
@@ -1240,6 +1255,26 @@ mod tests {
     }
 
     #[test]
+    fn only_the_landing_points_of_a_rope_lie_on_the_floor_under_its_pin() {
+        let mut scene = Scene::new();
+        // Longer than the way to the floor.
+        let pin = Vec2::new(200.0, FLOOR + 60.0);
+        let way: &[Vec2] = &[pin, pin + Vec2::X * 100.0];
+        let [hanging, landing] = [(); 2].map(|()| scene.tie(&[way], &[pin]));
+        let rope = scene.rope(landing).clone();
+        let points = 0..rope.points().len();
+        *scene.rope_mut(landing) = rope.landing(points);
+        scene.wait(300);
+        assert!(scene.lowest(hanging).y < FLOOR - 30.0);
+        assert!(scene.lowest(landing).y >= FLOOR);
+        let points = scene.rope(landing).points();
+        let lie = points.iter().filter(|point| point.pos.y < FLOOR + 4.0);
+        assert!(lie.count() >= 4);
+        assert!(!points.iter().any(Point::is_loose));
+        assert!(scene.stretch(landing) < 1.1, "{}", scene.stretch(landing));
+    }
+
+    #[test]
     fn a_rope_without_a_pin_hangs_from_the_other_one() {
         let mut scene = Scene::new();
         let [left, right] = [Vec2::new(140.0, 300.0), Vec2::new(260.0, 300.0)];
@@ -1275,6 +1310,31 @@ mod tests {
             assert!(scene.stretch(rope) < 1.2, "{}", scene.stretch(rope));
         }
         assert!(scene.get(body).held);
+    }
+
+    #[test]
+    fn a_shock_kicks_a_rope_only_once() {
+        let mut scene = Scene::new();
+        let rope = scene.hanging(Vec2::new(200.0, 100.0), 40.0);
+        let strength = 1.4;
+        scene.app.world_mut().write_message(Shock {
+            at: Vec2::new(240.0, 60.0),
+            radius: 130.0,
+            strength,
+        });
+        let mut fastest: f32 = 0.0;
+        for _ in 0..60 {
+            scene.wait(1);
+            let speeds = scene
+                .rope(rope)
+                .points()
+                .iter()
+                .map(|point| point.vel.length());
+            fastest = speeds.fold(fastest, f32::max);
+        }
+        // The lower end is faster than what swings with it.
+        let kick = strength * SHOCK_KICK;
+        assert!((0.5 * kick..1.2 * kick).contains(&fastest), "{fastest}");
     }
 
     #[test]
