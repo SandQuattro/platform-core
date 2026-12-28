@@ -1,7 +1,7 @@
 //! Sounds of the level: the farther from the camera, the quieter.
 //!
 //! A clip sounds once at a time, so a crowd does not add up to noise. A film silences
-//! the level.
+//! the level, and a pause of the game time holds its sounds.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -211,6 +211,26 @@ pub(crate) fn hum(
             commands.entity(entity).remove::<(AudioPlayer, AudioSink)>();
         } else if let Ok(mut sink) = sinks.get_mut(entity) {
             sink.set_volume(Volume::Linear(volume));
+        }
+    }
+}
+
+/// What sounds when the game time stops goes on with it. A sound that starts during the
+/// pause, of a menu for example, is heard.
+pub(crate) fn hold_sounds(
+    time: Option<Res<Time<Virtual>>>,
+    sinks: Query<&AudioSink>,
+    mut held: Local<bool>,
+) {
+    let is_paused = time.is_some_and(|time| time.is_paused());
+    if std::mem::replace(&mut *held, is_paused) == is_paused {
+        return;
+    }
+    for sink in &sinks {
+        if is_paused {
+            sink.pause();
+        } else {
+            sink.play();
         }
     }
 }

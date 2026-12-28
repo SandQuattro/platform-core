@@ -1,4 +1,4 @@
-//! Strict, dependency-free RFC 8259 JSON parser.
+//! Strict, dependency-free RFC 8259 JSON parser, and the way back to text.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -123,6 +123,100 @@ impl JsonValue {
     pub fn get(&self, key: &str) -> Option<&JsonValue> {
         self.as_object()?.get(key)
     }
+
+    pub fn object<const N: usize>(members: [(&str, JsonValue); N]) -> Self {
+        let members = members.map(|(key, value)| (key.to_owned(), value));
+        Self::Object(members.into())
+    }
+}
+
+impl From<bool> for JsonValue {
+    fn from(value: bool) -> Self {
+        Self::Bool(value)
+    }
+}
+
+impl From<i64> for JsonValue {
+    fn from(value: i64) -> Self {
+        Self::Number(JsonNumber::Int(value))
+    }
+}
+
+impl From<usize> for JsonValue {
+    /// A number beyond `i64` becomes a float, as the parser reads it.
+    fn from(value: usize) -> Self {
+        Self::Number(match i64::try_from(value) {
+            Ok(value) => JsonNumber::Int(value),
+            Err(_) => JsonNumber::Float(value as f64),
+        })
+    }
+}
+
+impl From<f32> for JsonValue {
+    fn from(value: f32) -> Self {
+        Self::Number(JsonNumber::Float(value.into()))
+    }
+}
+
+impl From<&str> for JsonValue {
+    fn from(value: &str) -> Self {
+        Self::String(value.to_owned())
+    }
+}
+
+impl<T: Into<JsonValue>> FromIterator<T> for JsonValue {
+    fn from_iter<I: IntoIterator<Item = T>>(values: I) -> Self {
+        Self::Array(values.into_iter().map(Into::into).collect())
+    }
+}
+
+/// Text that [`parse_json`] reads back as the same value. JSON has no word for a number
+/// that is not finite, so it becomes `null`.
+impl fmt::Display for JsonValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Null => f.write_str("null"),
+            Self::Bool(value) => write!(f, "{value}"),
+            Self::Number(JsonNumber::Int(value)) => write!(f, "{value}"),
+            // `Debug` keeps the point of a whole number.
+            Self::Number(JsonNumber::Float(value)) if value.is_finite() => write!(f, "{value:?}"),
+            Self::Number(JsonNumber::Float(_)) => f.write_str("null"),
+            Self::String(text) => write_string(f, text),
+            Self::Array(items) => {
+                f.write_str("[")?;
+                for (number, item) in items.iter().enumerate() {
+                    if number > 0 {
+                        f.write_str(",")?;
+                    }
+                    write!(f, "{item}")?;
+                }
+                f.write_str("]")
+            }
+            Self::Object(members) => {
+                f.write_str("{")?;
+                for (number, (key, value)) in members.iter().enumerate() {
+                    if number > 0 {
+                        f.write_str(",")?;
+                    }
+                    write_string(f, key)?;
+                    write!(f, ":{value}")?;
+                }
+                f.write_str("}")
+            }
+        }
+    }
+}
+
+fn write_string(f: &mut fmt::Formatter<'_>, text: &str) -> fmt::Result {
+    f.write_str("\"")?;
+    for letter in text.chars() {
+        match letter {
+            '"' | '\\' => write!(f, "\\{letter}")?,
+            '\0'..='\u{1f}' => write!(f, "\\u{:04x}", u32::from(letter))?,
+            _ => write!(f, "{letter}")?,
+        }
+    }
+    f.write_str("\"")
 }
 
 /// Parses a complete JSON document. Duplicate object keys keep the last value.
@@ -613,5 +707,28 @@ mod tests {
         assert_eq!(parse("7.0").as_i64(), None);
         assert_eq!(parse("7.0").as_u64(), None);
         assert_eq!(parse("7.5").as_f64(), Some(7.5));
+    }
+
+    #[test]
+    fn a_written_value_is_read_as_the_same_one() {
+        let value = JsonValue::object([
+            ("whole", 3_usize.into()),
+            ("below", (-7_i64).into()),
+            ("float", 60.0_f32.into()),
+            ("small", 0.1_f32.into()),
+            ("huge", float(1e300)),
+            ("text", "a \"quote\" \\ \n \u{1} жё 😀".into()),
+            ("list", [1_usize, 2, 3].into_iter().collect()),
+            ("none", JsonValue::Array(Vec::new())),
+            ("deep", JsonValue::object([("yes", true.into())])),
+            ("null", JsonValue::Null),
+        ]);
+        assert_eq!(parse(&value.to_string()), value);
+        assert_eq!(
+            JsonValue::from_iter([1_i64, 2]).to_string(),
+            "[1,2]",
+            "without spaces"
+        );
+        assert_eq!(float(f64::NAN).to_string(), "null");
     }
 }

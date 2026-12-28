@@ -255,8 +255,37 @@ impl Rope {
         }
     }
 
-    /// Lets the rope come to rest, without wind.
+    /// Breaks a new rope as another one of the same shape was broken, for a game that is
+    /// loaded: `cut` are the numbers of the links, `unpinned` those of the points that
+    /// have lost their pins. What holds no more is gone already.
+    ///
+    /// # Panics
+    ///
+    /// If the rope has no link or point with such a number.
+    pub fn break_again(&mut self, cut: &[usize], unpinned: &[usize]) {
+        for &link in cut {
+            self.links[link].cut = true;
+        }
+        for &point in unpinned {
+            self.points[point].pinned = false;
+        }
+        self.find_loose();
+        for point in self.points.iter_mut().filter(|point| point.is_loose()) {
+            point.left = Some(0.0);
+        }
+    }
+
+    /// Lets the rope come to rest, without wind and floors.
     pub fn settle(&mut self, gravity: f32) {
+        self.come_to_rest(gravity, |_, _| {});
+    }
+
+    /// As [`Self::settle`], but the points that land on floors lie on those of the map.
+    pub fn settle_on(&mut self, map: &TileMap, gravity: f32) {
+        self.come_to_rest(gravity, |rope, dt| rope.land(map, dt));
+    }
+
+    fn come_to_rest(&mut self, gravity: f32, land: impl Fn(&mut Self, f32)) {
         let forces = Forces {
             gravity,
             dt: 1.0 / 60.0,
@@ -265,6 +294,7 @@ impl Rope {
         };
         for _ in 0..600 {
             self.swing(&forces);
+            land(self, forces.dt);
             for point in &mut self.points {
                 point.vel *= 0.95;
                 point.before = point.pos;
@@ -1275,6 +1305,25 @@ mod tests {
     }
 
     #[test]
+    fn a_rope_comes_to_rest_on_the_floor_of_a_map() {
+        let mut scene = Scene::new();
+        let pin = Vec2::new(200.0, FLOOR + 60.0);
+        let whole = scene.tie(&[&[pin, pin + Vec2::X * 100.0]], &[pin]);
+        let points = 0..scene.rope(whole).points().len();
+        let mut rope = scene.rope(whole).clone().landing(points);
+        let world = scene.app.world().resource::<WorldMap>();
+        rope.settle_on(&world.tilemap, 780.0);
+        let lands = scene.hang(rope);
+        assert!(scene.lowest(lands).y >= FLOOR);
+        // It lies there already.
+        let before = scene.rope(lands).clone();
+        scene.wait(60);
+        for (now, before) in scene.rope(lands).points().iter().zip(before.points()) {
+            assert!(now.pos.distance(before.pos) < 1.0, "{now:?} {before:?}");
+        }
+    }
+
+    #[test]
     fn a_rope_without_a_pin_hangs_from_the_other_one() {
         let mut scene = Scene::new();
         let [left, right] = [Vec2::new(140.0, 300.0), Vec2::new(260.0, 300.0)];
@@ -1294,6 +1343,40 @@ mod tests {
                 .iter()
                 .all(|point| point.pos.y < 40.0)
         );
+    }
+
+    #[test]
+    fn a_rope_breaks_again_as_it_was() {
+        let mut scene = Scene::new();
+        let [left, right] = [Vec2::new(140.0, 300.0), Vec2::new(260.0, 300.0)];
+        let whole = scene.sagging(left, right);
+        let new = scene.rope(whole).clone();
+        // One pin is lost, and a cut near the other one lets the most of it fall.
+        let mut rope = scene.rope_mut(whole);
+        rope.unpin(|place| place.distance(left) < 4.0);
+        assert_eq!(rope.cut(|a, b| a.x < 240.0 && b.x >= 240.0).len(), 1);
+        scene.wait(600);
+        let old = scene.rope(whole);
+        let numbers = |of: &dyn Fn(usize) -> bool, count: usize| -> Vec<usize> {
+            (0..count).filter(|&number| of(number)).collect()
+        };
+        let cut = numbers(&|link| old.links[link].cut, old.links.len());
+        let was_pinned = |point: usize| new.points[point].pinned && !old.points[point].pinned;
+        let unpinned = numbers(&was_pinned, old.points.len());
+        assert_eq!((cut.len(), unpinned.len()), (1, 1));
+
+        let mut again = new.clone();
+        again.break_again(&cut, &unpinned);
+        again.settle(780.0);
+        assert_eq!(again.links, old.links);
+        for (again, old) in again.points.iter().zip(&old.points) {
+            assert_eq!(again.pinned, old.pinned);
+            assert_eq!(again.is_gone(), old.is_gone());
+            if !old.is_gone() {
+                assert!(again.pos.distance(old.pos) < 2.0, "{again:?} {old:?}");
+            }
+        }
+        assert!(again.points.iter().any(Point::is_gone));
     }
 
     #[test]

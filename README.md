@@ -10,7 +10,8 @@ A Bevy `0.20.1` library for 2D platformers. It holds only what does not depend o
 - smooth-follow and room-snap cameras;
 - pickups, switches, locked doors, elevators, teleporters and triggers;
 - data-driven cutscenes of pictures, polygons, films, dialogue and sound;
-- sounds of the level that get quieter with the distance: a clip sounds once at a time or hums on at its place, and a film silences them;
+- sounds of the level that get quieter with the distance: a clip sounds once at a time or hums on at its place, and a film silences them. A pause of the game time holds them;
+- a save file of the player: a new one replaces the old one only when it is complete, and a broken one is set aside;
 - hot reload of maps, cutscenes and images.
 
 ## Use
@@ -18,7 +19,7 @@ A Bevy `0.20.1` library for 2D platformers. It holds only what does not depend o
 Games depend on a version tag, so a change here reaches a game only when the game moves to a new tag:
 
 ```toml
-platformer-core = { git = "<url of this repository>", tag = "v0.9.0" }
+platformer-core = { git = "<url of this repository>", tag = "v0.10.0" }
 ```
 
 To try local changes in a game before a new tag, add this to its `Cargo.toml` and do not commit it:

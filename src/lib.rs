@@ -11,6 +11,7 @@ pub mod ldtk;
 pub mod particles;
 pub mod physics;
 pub mod rope;
+pub mod saves;
 pub mod sound;
 pub mod sway;
 pub mod tiled;
@@ -35,7 +36,7 @@ use crate::physics::{
     MovingPlatforms, PhysicsClock, PhysicsConfig, step_fixed_simulation, sync_tilemap_visuals,
 };
 use crate::rope::swing_ropes;
-use crate::sound::{Hearing, PlaySound, hum, play_sounds};
+use crate::sound::{Hearing, PlaySound, hold_sounds, hum, play_sounds};
 use crate::sway::{Shock, Wind, sway};
 use crate::tilemap::TileMapDirty;
 
@@ -137,7 +138,7 @@ impl Plugin for PlatformerCorePlugin {
                         .after(step_fixed_simulation)
                         .in_set(CoreSystemSet::Physics),
                     update_platformer_camera.in_set(CoreSystemSet::Camera),
-                    (play_sounds, hum).after(CoreSystemSet::Camera),
+                    (play_sounds, (hum, hold_sounds).chain()).after(CoreSystemSet::Camera),
                 ),
             );
     }
