@@ -12,7 +12,7 @@ use bevy::sprite::Anchor;
 use bevy::sprite_render::{AlphaMode2d, ColorMaterial, MeshMaterial2d};
 use bevy::text::{FontSize, TextBounds};
 
-use crate::assets::PngAssetCache;
+use crate::assets::{PngAssetCache, decode_png_bytes};
 use crate::camera::{CameraRig, resolve_viewport_size};
 use crate::curve::sample_curve;
 use crate::json::{JsonError, JsonValue, parse_json};
@@ -94,6 +94,22 @@ pub enum CutsceneLayer {
         y: Vec<(f32, f32)>,
         frames: Vec<VectorFrame>,
     },
+    /// Pictures in one place, one after another. Each is decoded when its time
+    /// comes, so that a long film does not fill the memory.
+    Film {
+        size: Vec2,
+        z: f32,
+        x: Vec<(f32, f32)>,
+        y: Vec<(f32, f32)>,
+        frames: Vec<FilmFrame>,
+    },
+}
+
+/// A picture shown from `t` until the next frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FilmFrame {
+    pub t: f32,
+    pub image: PathBuf,
 }
 
 /// Polygons shown from `t` until the next frame.
@@ -176,7 +192,8 @@ struct Overlay {
 struct StageItem {
     entity: Entity,
     layer: usize,
-    /// The vector frame it belongs to; `None` for a sprite.
+    /// The vector frame it belongs to, or the film frame it shows; `None` for a
+    /// sprite and for a film before its first frame.
     frame: Option<usize>,
 }
 
@@ -375,47 +392,78 @@ fn parse_layer(value: &JsonValue) -> Result<CutsceneLayer, CutsceneLoadError> {
     let x = curve(layer, "x", 0.0)?;
     let y = curve(layer, "y", 0.0)?;
     match string(required(layer, "type")?, "type")?.as_str() {
-        "sprite" => {
-            let size = Vec2::from_array(numbers(required(layer, "size")?, "size")?);
-            if size.min_element() <= 0.0 {
-                return Err(invalid("`size` must be positive"));
-            }
-            Ok(CutsceneLayer::Sprite {
-                image: string(required(layer, "image")?, "image")?.into(),
-                size,
-                z,
-                x,
-                y,
-                alpha: curve(layer, "alpha", 1.0)?,
-            })
-        }
-        "vector" => {
-            required(layer, "frames")?;
-            let mut frames = list(layer, "frames", parse_frame)?;
-            if frames.is_empty() {
-                return Err(invalid("`frames` must not be empty"));
-            }
-            // The sort is stable, so the last of equal times wins below.
-            frames.sort_by(|a, b| a.t.total_cmp(&b.t));
-            let mut unique: Vec<VectorFrame> = Vec::with_capacity(frames.len());
-            for frame in frames {
-                match unique.last_mut() {
-                    Some(last) if last.t == frame.t => *last = frame,
-                    _ => unique.push(frame),
-                }
-            }
-            Ok(CutsceneLayer::Vector {
-                z,
-                x,
-                y,
-                frames: unique,
-            })
-        }
+        "sprite" => Ok(CutsceneLayer::Sprite {
+            image: string(required(layer, "image")?, "image")?.into(),
+            size: size(layer)?,
+            z,
+            x,
+            y,
+            alpha: curve(layer, "alpha", 1.0)?,
+        }),
+        "vector" => Ok(CutsceneLayer::Vector {
+            z,
+            x,
+            y,
+            frames: frames(layer, parse_vector_frame, |frame| frame.t)?,
+        }),
+        "film" => Ok(CutsceneLayer::Film {
+            size: size(layer)?,
+            z,
+            x,
+            y,
+            frames: frames(layer, parse_film_frame, |frame| frame.t)?,
+        }),
         other => Err(invalid(format!("unknown layer `type` {other:?}"))),
     }
 }
 
-fn parse_frame(value: &JsonValue) -> Result<VectorFrame, CutsceneLoadError> {
+fn size(layer: &Object) -> Result<Vec2, CutsceneLoadError> {
+    let size = Vec2::from_array(numbers(required(layer, "size")?, "size")?);
+    if size.min_element() <= 0.0 {
+        return Err(invalid("`size` must be positive"));
+    }
+    Ok(size)
+}
+
+/// The required `frames` sorted by time. The last of equal times wins.
+fn frames<T>(
+    layer: &Object,
+    parse: fn(&JsonValue) -> Result<T, CutsceneLoadError>,
+    time: fn(&T) -> f32,
+) -> Result<Vec<T>, CutsceneLoadError> {
+    required(layer, "frames")?;
+    let mut frames = list(layer, "frames", parse)?;
+    if frames.is_empty() {
+        return Err(invalid("`frames` must not be empty"));
+    }
+    // The sort is stable.
+    frames.sort_by(|a, b| time(a).total_cmp(&time(b)));
+    let mut unique: Vec<T> = Vec::with_capacity(frames.len());
+    for frame in frames {
+        match unique.last_mut() {
+            Some(last) if time(last) == time(&frame) => *last = frame,
+            _ => unique.push(frame),
+        }
+    }
+    Ok(unique)
+}
+
+/// The last frame that has begun by `elapsed`.
+fn current_frame<T>(frames: &[T], time: fn(&T) -> f32, elapsed: f32) -> Option<usize> {
+    frames
+        .partition_point(|frame| time(frame) <= elapsed)
+        .checked_sub(1)
+}
+
+fn parse_film_frame(value: &JsonValue) -> Result<FilmFrame, CutsceneLoadError> {
+    let frame = object(value, "frames")?;
+    Ok(FilmFrame {
+        t: number(required(frame, "t")?, "t")?,
+        image: string(required(frame, "image")?, "image")?.into(),
+    })
+}
+
+fn parse_vector_frame(value: &JsonValue) -> Result<VectorFrame, CutsceneLoadError> {
     let frame = object(value, "frames")?;
     required(frame, "polygons")?;
     Ok(VectorFrame {
@@ -748,7 +796,7 @@ fn spawn_overlay(
 struct Primitive<'a> {
     z: f32,
     layer: usize,
-    /// The frame and shape of a polygon; `None` for a sprite.
+    /// The frame and shape of a polygon; `None` for a sprite and a film.
     shape: Option<(usize, &'a VectorPolygon, Vec<[usize; 3]>)>,
 }
 
@@ -763,11 +811,13 @@ fn spawn_stage(
     let mut primitives = Vec::new();
     for (layer, content) in def.layers.iter().enumerate() {
         match content {
-            CutsceneLayer::Sprite { z, .. } => primitives.push(Primitive {
-                z: *z,
-                layer,
-                shape: None,
-            }),
+            CutsceneLayer::Sprite { z, .. } | CutsceneLayer::Film { z, .. } => {
+                primitives.push(Primitive {
+                    z: *z,
+                    layer,
+                    shape: None,
+                })
+            }
             CutsceneLayer::Vector { z, frames, .. } => {
                 for (frame, content) in frames.iter().enumerate() {
                     for polygon in &content.polygons {
@@ -826,17 +876,24 @@ fn spawn_stage(
                     Some(frame)
                 }
                 None => {
-                    if let CutsceneLayer::Sprite { image, size, .. } = &def.layers[primitive.layer]
-                        && let (Some(images), Some(cache)) = (
-                            assets.images.as_deref_mut(),
-                            assets.png_cache.as_deref_mut(),
-                        )
-                    {
-                        entity.insert(Sprite {
-                            image: cache.load_png(&base_dir.join(image), images).handle,
-                            custom_size: Some(*size),
-                            ..default()
-                        });
+                    match &def.layers[primitive.layer] {
+                        CutsceneLayer::Sprite { image, size, .. } => {
+                            if let (Some(images), Some(cache)) = (
+                                assets.images.as_deref_mut(),
+                                assets.png_cache.as_deref_mut(),
+                            ) {
+                                entity.insert(Sprite {
+                                    image: cache.load_png(&base_dir.join(image), images).handle,
+                                    custom_size: Some(*size),
+                                    ..default()
+                                });
+                            }
+                        }
+                        CutsceneLayer::Film { size, .. } => {
+                            let sprite = Sprite::from_color(Color::WHITE, *size);
+                            entity.insert((sprite, Visibility::Hidden));
+                        }
+                        CutsceneLayer::Vector { .. } => {}
                     }
                     None
                 }
@@ -868,6 +925,7 @@ pub struct OverlayParams<'w, 's> {
     sprites: Query<'w, 's, &'static mut Sprite>,
     visibility: Query<'w, 's, &'static mut Visibility>,
     texts: Query<'w, 's, (&'static mut Text2d, &'static mut TextBounds)>,
+    images: Option<ResMut<'w, Assets<Image>>>,
 }
 
 /// Advances the playing cutscene, then finishes it or redraws its overlay.
@@ -926,7 +984,7 @@ pub fn update_cutscene_director(
         }
     }
 
-    if let Some(overlay) = &active.overlay
+    if let Some(overlay) = &mut active.overlay
         && let Some((camera, projection)) = cameras.iter().next()
     {
         let fallback = rig.map_or_else(
@@ -934,15 +992,25 @@ pub fn update_cutscene_director(
             |rig| rig.fallback_viewport,
         );
         let view = resolve_viewport_size(camera, projection, fallback);
-        apply_overlay(&active.def, active.elapsed, overlay, view, &mut params);
+        let scene = (&active.def, active.base_dir.as_path());
+        apply_overlay(scene, active.elapsed, overlay, view, &mut params);
     }
+}
+
+/// Reads a picture of a film.
+fn load_film_frame(path: &Path) -> Option<Image> {
+    std::fs::read(path)
+        .map_err(|err| err.to_string())
+        .and_then(|bytes| decode_png_bytes(&bytes))
+        .inspect_err(|err| warn!("skipping film frame {}: {err}", path.display()))
+        .ok()
 }
 
 /// Lays the overlay out for a `view`-sized screen at time `elapsed`.
 fn apply_overlay(
-    def: &CutsceneDef,
+    (def, base_dir): (&CutsceneDef, &Path),
     elapsed: f32,
-    overlay: &Overlay,
+    overlay: &mut Overlay,
     view: Vec2,
     params: &mut OverlayParams,
 ) {
@@ -981,7 +1049,7 @@ fn apply_overlay(
         transform.scale = Vec3::new(zoom, zoom, 1.0);
     }
 
-    for item in &overlay.items {
+    for item in &mut overlay.items {
         let (x, y) = match &def.layers[item.layer] {
             CutsceneLayer::Sprite { x, y, alpha, .. } => {
                 if let Ok(mut sprite) = params.sprites.get_mut(item.entity) {
@@ -991,13 +1059,33 @@ fn apply_overlay(
                 (x, y)
             }
             CutsceneLayer::Vector { x, y, frames, .. } => {
-                let current = frames.partition_point(|f| f.t <= elapsed).checked_sub(1);
+                let current = current_frame(frames, |frame| frame.t, elapsed);
                 if let Ok(mut visibility) = params.visibility.get_mut(item.entity) {
                     visibility.set_if_neq(if current == item.frame {
                         Visibility::Inherited
                     } else {
                         Visibility::Hidden
                     });
+                }
+                (x, y)
+            }
+            CutsceneLayer::Film { x, y, frames, .. } => {
+                let current = current_frame(frames, |frame| frame.t, elapsed);
+                if current != item.frame
+                    && let Some(images) = params.images.as_deref_mut()
+                {
+                    // A broken picture is reported once: the last one stays.
+                    item.frame = current;
+                    let image = current.and_then(|current| {
+                        load_film_frame(&base_dir.join(&frames[current].image))
+                    });
+                    if let Some(image) = image
+                        && let Ok(mut sprite) = params.sprites.get_mut(item.entity)
+                        && let Ok(mut visibility) = params.visibility.get_mut(item.entity)
+                    {
+                        sprite.image = images.add(image);
+                        *visibility = Visibility::Inherited;
+                    }
                 }
                 (x, y)
             }
@@ -1301,6 +1389,9 @@ mod tests {
             r#""layers": [{"type": "sprite", "size": [1, 1]}]"#.to_owned(),
             r#""layers": [{"type": "sprite", "image": "a.png"}]"#.to_owned(),
             r#""layers": [{"type": "sprite", "image": "a.png", "size": [0, 1]}]"#.to_owned(),
+            r#""layers": [{"type": "film", "size": [1, 1]}]"#.to_owned(),
+            r#""layers": [{"type": "film", "size": [1, 1], "frames": [{"t": 0}]}]"#.to_owned(),
+            r#""layers": [{"type": "film", "frames": [{"t": 0, "image": "a.png"}]}]"#.to_owned(),
             r#""layers": [{"type": "vector"}]"#.to_owned(),
             r#""layers": [{"type": "vector", "frames": []}]"#.to_owned(),
             r#""layers": [{"type": "vector", "frames": [{"t": 0}]}]"#.to_owned(),
@@ -1977,6 +2068,58 @@ mod tests {
         }
         assert_eq!(text(&app, speaker), "", "t = 1.0: the line has ended");
         assert_eq!(text(&app, body), "");
+    }
+
+    /// Saves a picture of this many pixels in one row.
+    fn save_png(dir: &TempDir, width: u32) {
+        let image = Image::new_fill(
+            bevy::render::render_resource::Extent3d {
+                width,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            bevy::render::render_resource::TextureDimension::D2,
+            &[0, 255, 0, 255],
+            bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::MAIN_WORLD,
+        );
+        let path = dir.0.join(format!("{width}.png"));
+        image.try_into_dynamic().unwrap().save(path).unwrap();
+    }
+
+    #[test]
+    fn a_film_shows_one_picture_after_another() {
+        let dir = TempDir::new("film");
+        (1..=3).for_each(|width| save_png(&dir, width));
+        let json = r#"{"id": "film", "duration": 9, "skip_lock": 0, "layers": [
+            {"type": "film", "size": [64, 32], "y": [[0, 4]], "frames": [
+                {"t": 0.5, "image": "2.png"},
+                {"t": 0.25, "image": "1.png"},
+                {"t": 0.75, "image": "missing.png"},
+                {"t": 1, "image": "3.png"}
+            ]}
+        ]}"#;
+        let mut app = with_rendering(app(json, &dir.0));
+        play(&mut app, "film");
+        step(&mut app);
+        let film = stage_items(&mut app)[0];
+        // t = 0.125: before the first picture.
+        assert_eq!(*get::<Visibility>(&app, film), Visibility::Hidden);
+        assert_eq!(
+            get::<Transform>(&app, film).translation.xy(),
+            Vec2::new(0.0, 4.0)
+        );
+        let mut shown = Vec::new();
+        for _ in 0..8 {
+            step(&mut app);
+            let sprite = get::<Sprite>(&app, film);
+            assert_eq!(sprite.custom_size, Some(Vec2::new(64.0, 32.0)));
+            assert_eq!(*get::<Visibility>(&app, film), Visibility::Inherited);
+            let images = app.world().resource::<Assets<Image>>();
+            shown.push(images.get(&sprite.image).unwrap().width());
+        }
+        // The missing picture leaves the last one on the screen.
+        assert_eq!(shown, [1, 1, 2, 2, 2, 2, 3, 3]);
     }
 
     #[test]

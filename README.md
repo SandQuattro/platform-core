@@ -9,14 +9,15 @@ A Bevy `0.20.1` library for 2D platformers. It holds only what does not depend o
 - ropes that hang from their pins, swing, can be cut, and carry a body that climbs, swings itself and slides down a slope, with chosen points that land on floors, for decks of bridges;
 - smooth-follow and room-snap cameras;
 - pickups, switches, locked doors, elevators, teleporters and triggers;
-- data-driven cutscenes and hot reload of maps, cutscenes and images.
+- data-driven cutscenes of pictures, polygons, films, dialogue and sound;
+- hot reload of maps, cutscenes and images.
 
 ## Use
 
 Games depend on a version tag, so a change here reaches a game only when the game moves to a new tag:
 
 ```toml
-platformer-core = { git = "<url of this repository>", tag = "v0.7.0" }
+platformer-core = { git = "<url of this repository>", tag = "v0.8.0" }
 ```
 
 To try local changes in a game before a new tag, add this to its `Cargo.toml` and do not commit it:
