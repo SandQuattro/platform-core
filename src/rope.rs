@@ -48,6 +48,12 @@ const MAX_RISE_SPEED: f32 = 120.0;
 const RELEASE_COOLDOWN: f32 = 0.3;
 /// Share of the way to the rope that is left after each step.
 const PULL_IN: f32 = 0.75;
+/// Friction of the hands that slide, in parts of the weight.
+const FRICTION: f32 = 0.2;
+/// How fast the hands stop a slide, in pixels a second each second.
+const BRAKE: f32 = 900.0;
+/// So far to either side the rope shows where a slide leads.
+const BESIDE: f32 = 12.0;
 /// A body that a wall holds back so far from its rope lets go.
 const FARTHEST_HANDS: f32 = 10.0;
 
@@ -257,20 +263,32 @@ impl Rope {
         }
     }
 
-    /// Starts the end of all points that no pin holds any more.
-    fn find_loose(&mut self) {
+    /// Which points a pin holds, also when the link `without` is not there.
+    fn held(&self, without: Option<usize>) -> Vec<bool> {
         let mut held: Vec<bool> = self.points.iter().map(|point| point.pinned).collect();
         let mut spreads = true;
         while spreads {
             spreads = false;
-            for link in self.links.iter().filter(|link| !link.cut) {
+            for (number, link) in self.links.iter().enumerate() {
                 let [a, b] = link.ends;
-                if held[a] != held[b] {
+                if held[a] != held[b] && !link.cut && Some(number) != without {
                     (held[a], held[b]) = (true, true);
                     spreads = true;
                 }
             }
         }
+        held
+    }
+
+    /// A pin holds the rope on both sides of a link, so it does not just hang there.
+    fn is_spanned(&self, link: usize) -> bool {
+        let held = self.held(Some(link));
+        self.links[link].ends.iter().all(|&end| held[end])
+    }
+
+    /// Starts the end of all points that no pin holds any more.
+    fn find_loose(&mut self) {
+        let held = self.held(None);
         for (number, (point, held)) in self.points.iter_mut().zip(held).enumerate() {
             if !held && point.left.is_none() {
                 let turn = (number * 7 % 16) as f32 / 16.0;
@@ -341,6 +359,17 @@ impl Rope {
             };
             (link, part, end) = (next, start as f32, 1 - start);
         }
+    }
+
+    /// Where a body that goes along the rope moves. Its weight bends the rope under
+    /// its hands, so this lies between the ways on both sides of them.
+    fn heading(&self, place: Place, want: Vec2) -> Vec2 {
+        let here = self.mix(place, |point| point.pos);
+        let beside = |want: Vec2| {
+            let (Climb::To(there) | Climb::End(there)) = self.climb(place, want, BESIDE);
+            (self.mix(there, |point| point.pos) - here).normalize_or_zero()
+        };
+        (beside(want) - beside(-want)).normalize_or_zero()
     }
 
     /// Hangs a body on a place.
@@ -480,16 +509,19 @@ impl Rope {
 /// A body that takes a rope in the air while `Up` is held, as it takes a ladder.
 ///
 /// On the rope it climbs up and down, goes along where the rope is flat, and swings
-/// itself with `Left` and `Right`. Jump leaves the rope with its speed, `Down` lets
-/// go at the lower end or where the rope is flat.
+/// itself with `Left` and `Right`. Along a rope that is fixed on both sides it slides
+/// where the way leads down. Jump leaves the rope with its speed, `Down` lets go at the
+/// lower end or where the rope is flat.
 #[derive(Component, Debug, Clone, PartialEq)]
 pub struct RopeClimber {
     /// Height of the raised hands over the feet.
     pub hands: f32,
     /// How far from the hands a rope is taken.
     pub reach: f32,
-    /// Pixels a second along a rope.
+    /// Pixels a second along a rope, hand over hand.
     pub speed: f32,
+    /// The fastest slide.
+    pub slide: f32,
     /// Sideways acceleration of a body that swings itself.
     pub swing: f32,
     /// How much heavier the body is than a point of a rope.
@@ -506,6 +538,8 @@ struct Grip {
     place: Place,
     /// Speed along the rope, below zero downwards or to the left.
     climbs: f32,
+    /// The same of a slide, on the screen.
+    slides: Vec2,
 }
 
 impl RopeClimber {
@@ -514,6 +548,7 @@ impl RopeClimber {
             hands,
             reach: 8.0,
             speed: 60.0,
+            slide: 220.0,
             swing: 260.0,
             weight: 12.0,
             grip: None,
@@ -560,7 +595,8 @@ impl RopeClimber {
         self.grip = Some(Grip {
             rope: entity,
             place,
-            climbs: 0.0,
+            climbs: body.vel.x * rope.direction(place.link).x.abs(),
+            slides: Vec2::ZERO,
         });
         body.held = true;
         body.on_moving_platform = None;
@@ -576,32 +612,48 @@ impl RopeClimber {
         rope: &Rope,
         body: &mut PlatformerBody,
         input: &MoveInput,
+        gravity: f32,
         dt: f32,
     ) -> Option<(Place, f32)> {
         let want = Vec2::new(input.move_x, input.move_y).clamp_length_max(1.0);
         if input.move_x != 0.0 {
             body.facing = input.move_x.signum();
         }
-        let (place, moves) = if want == Vec2::ZERO {
+        let braked = grip.climbs.abs() - BRAKE * dt;
+        let way = if want == Vec2::ZERO && braked > self.speed {
+            Vec2::X * grip.climbs.signum()
+        } else {
+            want.normalize_or_zero()
+        };
+        let is_steep = way.y.abs() > way.x.abs();
+        let side = if is_steep { way.y } else { way.x }.signum();
+        let heading = rope.heading(grip.place, way);
+        let speed = if want == Vec2::ZERO {
+            braked
+        } else if is_steep || !rope.is_spanned(grip.place.link) {
+            self.speed
+        } else {
+            let kept = (grip.climbs * side).max(0.0);
+            let pull = -heading.y - FRICTION * heading.x.abs();
+            (kept + gravity * pull * dt).clamp(self.speed, self.slide.max(self.speed))
+        };
+        let (place, moves) = if way == Vec2::ZERO {
             (grip.place, false)
         } else {
-            match rope.climb(grip.place, want.normalize(), self.speed * dt) {
+            match rope.climb(grip.place, way, speed * dt) {
                 Climb::To(place) => (place, true),
                 Climb::End(_) if input.move_y < -0.5 => return None,
                 Climb::End(place) => (place, false),
             }
         };
-        let side = if want.y.abs() > want.x.abs() {
-            want.y
-        } else {
-            want.x
-        };
+        let speed = if moves { speed } else { 0.0 };
         self.grip = Some(Grip {
             place,
-            climbs: if moves {
-                side.signum() * self.speed
+            climbs: side * speed,
+            slides: if speed > self.speed {
+                heading * speed
             } else {
-                0.0
+                Vec2::ZERO
             },
             ..grip
         });
@@ -610,7 +662,8 @@ impl RopeClimber {
     }
 
     /// Brings the body to its hands on the rope. A wall holds both back.
-    fn follow(&mut self, place: Place, rope: &mut Rope, body: &mut PlatformerBody, map: &TileMap) {
+    fn follow(&mut self, grip: Grip, rope: &mut Rope, body: &mut PlatformerBody, map: &TileMap) {
+        let place = grip.place;
         self.apart *= PULL_IN;
         let hands = rope.mix(place, |point| point.pos) + self.apart;
         let way = hands - Vec2::new(0.0, self.hands) - body.pos;
@@ -620,7 +673,7 @@ impl RopeClimber {
         if hit_x || hit_y {
             rope.hold_back(place, -back);
         }
-        body.vel = rope.mix(place, |point| point.vel);
+        body.vel = rope.mix(place, |point| point.vel) + grip.slides;
         let on_floor = hit_y && way.y < 0.0;
         if on_floor || back.length() > FARTHEST_HANDS {
             self.let_go(body);
@@ -682,7 +735,7 @@ pub fn swing_ropes(
                 result.jumped = true;
                 None
             } else {
-                climber.steer(grip, &rope, &mut body, input, dt)
+                climber.steer(grip, &rope, &mut body, input, config.gravity, dt)
             };
             let Some((place, push)) = push else {
                 climber.let_go(&mut body);
@@ -718,7 +771,7 @@ pub fn swing_ropes(
         for (mut body, input, _, mut climber, ..) in &mut climbers {
             if let Some(grip) = climber.grip {
                 if let Ok((_, mut rope)) = ropes.get_mut(grip.rope) {
-                    climber.follow(grip.place, &mut rope, &mut body, map);
+                    climber.follow(grip, &mut rope, &mut body, map);
                 }
             } else if input.move_y > 0.5
                 && climber.cooldown == 0.0
@@ -1076,6 +1129,84 @@ mod tests {
         // Also with Up it does not take the rope again at once.
         scene.hold(body, 0.0, 1.0, 5);
         assert!(!scene.get(body).held);
+    }
+
+    /// Pixels a second along the way of the hands, frame by frame.
+    fn speeds(way: &[Vec2]) -> Vec<f32> {
+        let steps = way.windows(2).map(|pair| pair[0].distance(pair[1]));
+        steps.map(|step| step * 60.0).collect()
+    }
+
+    #[test]
+    fn a_body_slides_down_a_slope_and_climbs_back_hand_over_hand() {
+        for side in [1.0, -1.0] {
+            let mut scene = Scene::new();
+            let [top, end] =
+                [(-100.0, 340.0), (100.0, 240.0)].map(|(x, y)| Vec2::new(200.0 + side * x, y));
+            // Fixed in many places, a cable that hardly bends.
+            let pins: Vec<Vec2> = (0..=4).map(|n| top.lerp(end, n as f32 / 4.0)).collect();
+            scene.tie(&[&[top, end]], &pins);
+            let body = scene.hangs_on(top.lerp(end, 0.1));
+            let rest = scene.hold(body, 0.0, 0.0, 30);
+            assert!(rest[0].distance(rest[29]) < 3.0, "slides without a key");
+
+            let down = speeds(&scene.hold(body, side, 0.0, 50));
+            assert!(down[1] < 75.0 && down[48] > 130.0, "{down:?}");
+            let glide = scene.hold(body, 0.0, 0.0, 30);
+            assert!((glide[20].x - glide[29].x).abs() < 2.0, "{glide:?}");
+            let glides = glide[0].distance(glide[29]);
+            assert!((3.0..30.0).contains(&glides), "glides on for {glides}");
+
+            // The rope still swings a little, so this measures a longer way.
+            let up = scene.hold(body, -side, 0.0, 40);
+            let speed = up[9].distance(up[39]) * 2.0;
+            assert!((50.0..70.0).contains(&speed), "climbs with {speed}");
+
+            // A jump keeps the speed.
+            scene.hold(body, side, 0.0, 40);
+            scene.jump(body);
+            assert!(
+                scene.get(body).vel.x * side > 90.0,
+                "{}",
+                scene.get(body).vel
+            );
+        }
+    }
+
+    #[test]
+    fn a_slide_carries_a_body_up_the_other_side() {
+        let mut scene = Scene::new();
+        let [left, right] = [Vec2::new(100.0, 340.0), Vec2::new(280.0, 340.0)];
+        let rope = scene.sagging(left, right);
+        let body = scene.hangs_on(scene.rope(rope).points[2].pos);
+        let mut turned = None;
+        for _ in 0..240 {
+            let before = scene.hands(body);
+            let after = scene.hold(body, 1.0, 0.0, 1)[0];
+            if turned.is_none() && after.x > 200.0 {
+                turned = Some(before.distance(after) * 60.0);
+            }
+            assert!(scene.stretch(rope) < 1.1, "{}", scene.stretch(rope));
+        }
+        assert!(turned.unwrap() > 90.0, "{turned:?} on the way up");
+        // It also gets to the other end.
+        assert!(
+            scene.hands(body).distance(right) < 12.0,
+            "{}",
+            scene.hands(body)
+        );
+    }
+
+    #[test]
+    fn a_body_keeps_its_speed_when_it_takes_a_flat_rope() {
+        let mut scene = Scene::new();
+        let pins = [100.0, 160.0, 220.0, 280.0].map(|x| Vec2::new(x, 300.0));
+        scene.tie(&[&[pins[0], pins[3]]], &pins);
+        let body = scene.body(Vec2::new(120.0, 300.0), Vec2::new(115.0, 0.0));
+        scene.hold(body, 1.0, 1.0, 1);
+        assert!(scene.get(body).held);
+        let way = speeds(&scene.hold(body, 1.0, 0.0, 60));
+        assert!(way[5] > 90.0 && way[58] < 70.0, "{way:?}");
     }
 
     #[test]
