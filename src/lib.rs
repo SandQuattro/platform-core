@@ -10,6 +10,7 @@ pub mod json;
 pub mod ldtk;
 pub mod particles;
 pub mod physics;
+pub mod sway;
 pub mod tiled;
 pub mod tilemap;
 
@@ -31,6 +32,7 @@ use crate::particles::{DropLanded, move_debris, move_drops, wet_tiles, work_drip
 use crate::physics::{
     MovingPlatforms, PhysicsClock, PhysicsConfig, step_fixed_simulation, sync_tilemap_visuals,
 };
+use crate::sway::{Shock, Wind, sway};
 use crate::tilemap::TileMapDirty;
 
 /// System sets shared by the platformer systems.
@@ -58,6 +60,7 @@ impl Plugin for PlatformerCorePlugin {
         app.init_resource::<Time>()
             .init_resource::<TileMapDirty>()
             .init_resource::<CameraShake>()
+            .init_resource::<Wind>()
             .init_resource::<CameraRig>()
             .init_resource::<PngAssetCache>()
             .init_resource::<PhysicsConfig>()
@@ -77,6 +80,7 @@ impl Plugin for PlatformerCorePlugin {
             .add_message::<CutsceneFinishedEvent>()
             .add_message::<SceneActionEvent>()
             .add_message::<DropLanded>()
+            .add_message::<Shock>()
             .configure_sets(
                 Update,
                 (
@@ -115,8 +119,10 @@ impl Plugin for PlatformerCorePlugin {
                     (step_fixed_simulation, sync_tilemap_visuals)
                         .chain()
                         .in_set(CoreSystemSet::Physics),
-                    (work_stains, work_drips, move_debris, move_drops, wet_tiles)
-                        .chain()
+                    (
+                        sway,
+                        (work_stains, work_drips, move_debris, move_drops, wet_tiles).chain(),
+                    )
                         .run_if(no_cutscene_playing)
                         .after(step_fixed_simulation)
                         .in_set(CoreSystemSet::Physics),
