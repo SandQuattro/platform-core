@@ -1,0 +1,32 @@
+# platformer-core
+
+A Bevy `0.20.1` library for 2D platformers. It holds only what does not depend on a particular game: no game assets, formats or rules.
+
+- LDtk and Tiled map loaders, PNG tilesets and sprite sheets;
+- deterministic 60 Hz tile physics: ledge grab and climb-up, ladders, one-way and moving decks, crouch and roll;
+- smooth-follow and room-snap cameras;
+- pickups, switches, locked doors, elevators, teleporters and triggers;
+- data-driven cutscenes and hot reload of maps, cutscenes and images.
+
+## Use
+
+Games depend on a version tag, so a change here reaches a game only when the game moves to a new tag:
+
+```toml
+platformer-core = { git = "<url of this repository>", tag = "v0.1.0" }
+```
+
+To try local changes in a game before a new tag, add this to its `Cargo.toml` and do not commit it:
+
+```toml
+[patch."<the same url>"]
+platformer-core = { path = "<path to this repository>" }
+```
+
+## Checks
+
+```bash
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
