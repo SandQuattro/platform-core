@@ -14,6 +14,7 @@ pub mod json;
 pub mod ldtk;
 pub mod particles;
 pub mod physics;
+pub mod remote_assets;
 pub mod rope;
 pub mod saves;
 pub mod sound;

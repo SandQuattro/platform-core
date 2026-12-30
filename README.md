@@ -14,6 +14,7 @@ A Bevy `0.20.1` library for 2D platformers. It holds only what does not depend o
 - pickups, switches, locked doors, elevators, teleporters and triggers;
 - data-driven cutscenes of pictures, polygons, films, dialogue and sound;
 - sounds of the level that get quieter with the distance: a clip sounds once at a time or hums on at its place, and a film silences them. A pause of the game time holds them;
+- portable asset directory discovery and on-demand HTTPS pack downloader (`remote_assets`): lets a lightweight binary download SHA-256-verified `.tar.gz` asset packs from the player's own private S3 / Cloudflare R2 / HTTPS server into the user cache, with an embedded Bevy setup & progress UI and offline reuse;
 - a save file of the player: a new one replaces the old one only when it is complete, and a broken one is set aside;
 - hot reload of maps, cutscenes and images.
 
@@ -22,7 +23,7 @@ A Bevy `0.20.1` library for 2D platformers. It holds only what does not depend o
 Games depend on a version tag, so a change here reaches a game only when the game moves to a new tag:
 
 ```toml
-platformer-core = { git = "<url of this repository>", tag = "v0.13.0" }
+platformer-core = { git = "<url of this repository>", tag = "v0.14.0" }
 ```
 
 To try local changes in a game before a new tag, add this to its `Cargo.toml` and do not commit it:

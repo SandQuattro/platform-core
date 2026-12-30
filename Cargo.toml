@@ -1,10 +1,14 @@
 [package]
 name = "platformer-core"
-version = "0.13.0"
+version = "0.14.0"
 edition = "2024"
 
 [dependencies]
 bevy = { version = "=0.20.1", default-features = false, features = ["2d", "bevy_audio", "wav"] }
+flate2 = "1"
+sha2 = "0.10"
+tar = "0.4"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [profile.dev]
 debug = 0
