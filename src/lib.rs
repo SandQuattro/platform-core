@@ -8,6 +8,7 @@ pub mod capture;
 pub mod curve;
 pub mod cutscene;
 pub mod destruct;
+pub mod distortion;
 pub mod hot_reload;
 pub mod interact;
 pub mod json;
@@ -30,6 +31,7 @@ use crate::cutscene::{
     CutsceneDirector, CutsceneFinishedEvent, CutsceneInput, CutsceneLibrary, PlayCutsceneEvent,
     start_cutscene_director, update_cutscene_director,
 };
+use crate::distortion::{DistortionWaves, update_distortion_waves};
 use crate::hot_reload::{HotReloadWatcher, ReloadEvent, poll_hot_reload};
 use crate::interact::{
     DoorLockedEvent, EntitySpriteRegistry, Inventory, PendingSceneActions, PickupEvent,
@@ -70,6 +72,7 @@ impl Plugin for PlatformerCorePlugin {
         app.init_resource::<Time>()
             .init_resource::<TileMapDirty>()
             .init_resource::<CameraShake>()
+            .init_resource::<DistortionWaves>()
             .init_resource::<Wind>()
             .init_resource::<CameraRig>()
             .init_resource::<PngAssetCache>()
@@ -143,6 +146,7 @@ impl Plugin for PlatformerCorePlugin {
                         .after(step_fixed_simulation)
                         .in_set(CoreSystemSet::Physics),
                     update_platformer_camera.in_set(CoreSystemSet::Camera),
+                    update_distortion_waves.after(CoreSystemSet::Camera),
                     (play_sounds, (hum, hold_sounds).chain()).after(CoreSystemSet::Camera),
                 ),
             );
