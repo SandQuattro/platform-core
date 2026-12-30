@@ -44,6 +44,12 @@ pub enum AssetState {
     Ready,
 }
 
+/// Run condition that returns `true` when [`AssetState::Ready`] is active, or when
+/// [`AssetBootstrapPlugin`] is not installed (e.g. headless unit tests).
+pub fn assets_ready(state: Option<Res<State<AssetState>>>) -> bool {
+    state.is_none_or(|s| *s.get() == AssetState::Ready)
+}
+
 /// Resolved local directory holding the game's assets.
 #[derive(Resource, Debug, Clone, PartialEq, Eq)]
 pub struct AssetRoot(pub PathBuf);

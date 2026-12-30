@@ -351,12 +351,15 @@ fn drift_motes(
 fn release_drifters(
     mut commands: Commands,
     time: Res<Time>,
-    (config, art, world): (Res<AirConfig>, Res<AirArt>, Res<WorldMap>),
+    (config, art, world): (Res<AirConfig>, Res<AirArt>, Option<Res<WorldMap>>),
     mut state: ResMut<AirState>,
     camera: Single<&Transform, With<Camera2d>>,
     shedders: Query<(Entity, &Sway, &ViewVisibility), With<AirShedder>>,
     drifters: Query<&Drifter>,
 ) {
+    let Some(world) = world else {
+        return;
+    };
     let dt = time.delta_secs().min(MAX_DT);
     if dt <= 0.0 {
         return;
@@ -491,10 +494,13 @@ fn drift_drifters(
     time: Res<Time>,
     (config, art): (Res<AirConfig>, Res<AirArt>),
     mut state: ResMut<AirState>,
-    world: Res<WorldMap>,
+    world: Option<Res<WorldMap>>,
     camera: Single<&Transform, (With<Camera2d>, Without<Drifter>)>,
     mut drifters: Query<(Entity, &mut Drifter, &mut Transform, &mut Sprite)>,
 ) {
+    let Some(world) = world else {
+        return;
+    };
     let dt = time.delta_secs().min(MAX_DT);
     if dt <= 0.0 {
         return;
