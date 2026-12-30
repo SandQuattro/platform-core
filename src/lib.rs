@@ -7,6 +7,7 @@ pub mod camera;
 pub mod capture;
 pub mod curve;
 pub mod cutscene;
+pub mod destruct;
 pub mod hot_reload;
 pub mod interact;
 pub mod json;
