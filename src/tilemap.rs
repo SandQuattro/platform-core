@@ -130,6 +130,12 @@ impl TileMap {
         )
     }
 
+    /// Whether the cell containing `point` in world space is solid.
+    pub fn solid_at(&self, point: Vec2) -> bool {
+        let cell = self.world_to_cell(point);
+        self.is_solid(cell.x as isize, cell.y as isize)
+    }
+
     pub fn is_one_way(&self, col: isize, row: isize) -> bool {
         self.get(col, row) == TileKind::OneWay
     }
@@ -419,6 +425,58 @@ pub fn spawn_tilemap_visuals(
             ));
         }
     }
+}
+
+/// Where a ray meets a solid cell of a [`TileMap`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TileHit {
+    pub point: Vec2,
+    /// `true` when the ray hit the vertical face of a wall rather than a floor or ceiling.
+    pub wall: bool,
+}
+
+/// First obstacle hit by [`raycast`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RayEnd {
+    Tile(TileHit),
+    Body(Entity, Vec2),
+}
+
+impl RayEnd {
+    pub fn point(self) -> Vec2 {
+        match self {
+            Self::Tile(hit) => hit.point,
+            Self::Body(_, point) => point,
+        }
+    }
+}
+
+/// Steps a ray from `from` by `step` up to `range` times until it hits one of
+/// `targets` or a solid tile of `map`.
+pub fn raycast(
+    map: &TileMap,
+    targets: &[(Entity, Rect)],
+    from: Vec2,
+    step: Vec2,
+    range: usize,
+) -> Option<RayEnd> {
+    let mut at = from;
+    (0..range).find_map(|_| {
+        let next = at + step;
+        let wall = map.solid_at(Vec2::new(next.x, at.y));
+        at = next;
+        if let Some((whom, _)) = targets.iter().find(|(_, area)| area.contains(next)) {
+            return Some(RayEnd::Body(*whom, next));
+        }
+        map.solid_at(next)
+            .then_some(RayEnd::Tile(TileHit { point: next, wall }))
+    })
+}
+
+/// Returns `true` if no solid tile lies on the line segment between `from` and `to`.
+pub fn is_clear(map: &TileMap, from: Vec2, to: Vec2) -> bool {
+    let steps = (from.distance(to) / map.tile_size).ceil().max(1.0);
+    (0..=steps as usize).all(|step| !map.solid_at(from.lerp(to, step as f32 / steps)))
 }
 
 #[cfg(test)]

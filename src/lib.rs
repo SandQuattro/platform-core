@@ -1,7 +1,9 @@
 //! Reusable 2D platformer building blocks on top of Bevy.
 
 pub mod assets;
+pub mod bridge;
 pub mod camera;
+pub mod capture;
 pub mod curve;
 pub mod cutscene;
 pub mod hot_reload;

@@ -1011,6 +1011,55 @@ pub fn step_elevators_substep(
     }
 }
 
+/// Cells of a [`TileMap`] temporarily stamped solid while an [`Elevator`] is stopped,
+/// so bodies can grab and climb its deck like any other ledge.
+#[derive(Component, Debug, Default, Clone, PartialEq, Eq)]
+pub struct ElevatorDeck(Vec<IVec2>);
+
+impl ElevatorDeck {
+    /// Marks the tile row directly beneath the elevator deck as solid.
+    pub fn stamp(&mut self, map: &mut TileMap, pos: Vec2, deck_width: f32) {
+        if !self.0.is_empty() {
+            return;
+        }
+        let half = 0.5 * map.tile_size;
+        let corner = Vec2::new(pos.x - deck_width * 0.5, pos.y - map.tile_size);
+        let from = map.world_to_cell(corner + half);
+        let to = map.world_to_cell(corner + Vec2::new(deck_width, map.tile_size) - half);
+        for y in from.y..=to.y {
+            for x in from.x..=to.x {
+                if x >= 0 && y >= 0 && !map.is_solid(x as isize, y as isize) {
+                    map.set(x as usize, y as usize, TileKind::Solid);
+                    self.0.push(IVec2::new(x, y));
+                }
+            }
+        }
+    }
+
+    /// Clears the cells previously stamped by [`Self::stamp`].
+    pub fn unstamp(&mut self, map: &mut TileMap) {
+        for cell in self.0.drain(..) {
+            map.set(cell.x as usize, cell.y as usize, TileKind::Empty);
+        }
+    }
+}
+
+/// Keeps stopped [`ElevatorDeck`]s stamped in `world.tilemap` and clears them while
+/// their elevator is moving.
+pub fn sync_elevator_decks(
+    mut world: ResMut<WorldMap>,
+    mut elevators: Query<(&Elevator, &mut ElevatorDeck)>,
+) {
+    let map = &mut world.tilemap;
+    for (elevator, mut deck) in &mut elevators {
+        if elevator.active {
+            deck.unstamp(map);
+        } else {
+            deck.stamp(map, elevator.pos, elevator.deck_size.x);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use bevy::ecs::world::CommandQueue;

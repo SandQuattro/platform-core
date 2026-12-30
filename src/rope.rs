@@ -839,6 +839,12 @@ pub fn swing_ropes(
     }
 }
 
+/// Whether two 2D line segments cross strictly between their endpoints.
+pub fn segments_cross([a, b]: [Vec2; 2], [c, d]: [Vec2; 2]) -> bool {
+    let side = |from: Vec2, to: Vec2, place: Vec2| (to - from).perp_dot(place - from) > 0.0;
+    side(a, b, c) != side(a, b, d) && side(c, d, a) != side(c, d, b)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;

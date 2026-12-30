@@ -542,6 +542,61 @@ pub(crate) fn work_drips(
     }
 }
 
+/// Picks a subset of `places` in random order so that no two chosen points are
+/// closer than `min_distance`.
+pub fn spread_points(places: &[Vec2], min_distance: f32, dice: &mut Dice) -> Vec<bool> {
+    let mut order: Vec<_> = (0..places.len())
+        .map(|index| (dice.roll(0.0..1.0), index))
+        .collect();
+    order.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut picked = vec![false; places.len()];
+    for (_, index) in order {
+        let is_near = |(place, &is_picked): (&Vec2, &bool)| {
+            is_picked && place.distance(places[index]) < min_distance
+        };
+        picked[index] = !places.iter().zip(&picked).any(is_near);
+    }
+    picked
+}
+
+/// Finds narrow hanging tips in a 2D opacity mask (`is_drawn(x, y)`): at most
+/// `tip_width` pixels wide, at least `length` pixels tall above, clear on both
+/// sides, and with at least `clearance` empty pixels directly beneath.
+pub fn hanging_tips(
+    width: usize,
+    height: usize,
+    is_drawn: impl Fn(i32, i32) -> bool,
+    tip_width: i32,
+    length: i32,
+    clearance: i32,
+) -> Vec<IVec2> {
+    let mut ends = Vec::new();
+    for y in length..height as i32 - clearance {
+        let mut x = 0;
+        while x < width as i32 {
+            let from = x;
+            while is_drawn(x, y) && !is_drawn(x, y + 1) {
+                x += 1;
+            }
+            let span = x - from;
+            x += 1;
+            if !(1..=tip_width).contains(&span) {
+                continue;
+            }
+            let (left, middle, right) = (from - 3, from + (span - 1) / 2, from + span + 2);
+            let hangs = (1..length).all(|up| (left + 2..right - 1).any(|x| is_drawn(x, y - up)));
+            let alone =
+                (0..length / 2).all(|up| !is_drawn(left, y - up) && !is_drawn(right, y - up));
+            let is_last = (left + 2..right - 1).all(|x| !is_drawn(x, y + 1));
+            let is_free = is_last && (1..=clearance).all(|down| !is_drawn(middle, y + down));
+            if hangs && alone && is_free {
+                ends.push(IVec2::new(middle, y));
+            }
+        }
+    }
+    ends
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;

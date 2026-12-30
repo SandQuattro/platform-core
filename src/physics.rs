@@ -51,6 +51,38 @@ impl Default for PhysicsClock {
     }
 }
 
+/// Interpolates a body's rendered position between fixed physics steps so motion
+/// stays smooth at any display frame rate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Motion {
+    before: Vec2,
+    now: Vec2,
+    accumulator: f32,
+}
+
+impl Motion {
+    pub fn at(pos: Vec2) -> Self {
+        Self {
+            before: pos,
+            now: pos,
+            accumulator: 0.0,
+        }
+    }
+
+    /// Takes the physics position after a frame of `dt` and returns the interpolated
+    /// point to draw.
+    pub fn follow(&mut self, pos: Vec2, clock: &PhysicsClock, dt: f32) -> Vec2 {
+        let steps = ((self.accumulator + dt - clock.accumulator) / clock.fixed_dt).round();
+        if steps >= 1.0 {
+            self.before = self.now.lerp(pos, (steps - 1.0) / steps);
+            self.now = pos;
+        }
+        self.accumulator = clock.accumulator;
+        self.before
+            .lerp(self.now, clock.accumulator / clock.fixed_dt)
+    }
+}
+
 /// A one-way deck that carries the bodies standing on it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MovingPlatform {

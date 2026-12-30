@@ -153,6 +153,205 @@ impl SpriteSheet {
     }
 }
 
+/// An RGBA8 pixel (`[r, g, b, a]`).
+pub type Pixel = [u8; 4];
+
+/// Builds a nearest-sampled sRGB RGBA8 [`Image`] from row-major pixels.
+pub fn rgba_image(width: usize, pixels: Vec<Pixel>) -> Image {
+    let height = pixels.len().checked_div(width).unwrap_or(0);
+    let mut image = Image::new(
+        Extent3d {
+            width: width as u32,
+            height: height as u32,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        pixels.into_flattened(),
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::default(),
+    );
+    image.sampler = ImageSampler::nearest();
+    image
+}
+
+/// Views the raw RGBA8 pixels of an [`Image`].
+pub fn image_pixels(image: &Image) -> Result<&[Pixel], String> {
+    Ok(image.data.as_ref().ok_or("no pixels")?.as_chunks().0)
+}
+
+/// Mutable row-major RGBA8 pixel buffer for composing sprites and UI panels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Canvas {
+    width: usize,
+    pixels: Vec<Pixel>,
+}
+
+impl Canvas {
+    pub fn new(width: usize, height: usize, color: Pixel) -> Self {
+        Self {
+            width,
+            pixels: vec![color; width * height],
+        }
+    }
+
+    pub fn from_image(image: &Image) -> Result<Self, String> {
+        Ok(Self {
+            width: image.width() as usize,
+            pixels: image_pixels(image)?.to_vec(),
+        })
+    }
+
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn height(&self) -> usize {
+        self.pixels.len().checked_div(self.width).unwrap_or(0)
+    }
+
+    pub fn row(&self, row: usize) -> &[Pixel] {
+        &self.pixels[row * self.width..][..self.width]
+    }
+
+    pub fn row_mut(&mut self, row: usize) -> &mut [Pixel] {
+        &mut self.pixels[row * self.width..][..self.width]
+    }
+
+    /// Copies `other` onto `self` at `[left, top]`, skipping fully transparent pixels.
+    pub fn lay(&mut self, other: &Self, [left, top]: [usize; 2]) {
+        for row in 0..other.height() {
+            let under = &mut self.row_mut(top + row)[left..];
+            for (pixel, &over) in under.iter_mut().zip(other.row(row)) {
+                if over[3] != 0 {
+                    *pixel = over;
+                }
+            }
+        }
+    }
+
+    pub fn into_image(self) -> Image {
+        rgba_image(self.width, self.pixels)
+    }
+}
+
+/// Fixed-size two-tone (foreground + shadow) bitmap font cut from a grid image.
+///
+/// Shade `0` is transparent, `1` is shadow and `2` is foreground.
+#[derive(Resource, Debug, Clone)]
+pub struct BitmapFont {
+    glyph_size: usize,
+    first_char: u32,
+    line_height: usize,
+    padding: usize,
+    shadow: Pixel,
+    glyphs: Vec<Vec<u8>>,
+}
+
+impl BitmapFont {
+    /// Cuts glyphs from a sheet laid out in `columns` per row, where each glyph
+    /// occupies `glyph_size * scale` source pixels.
+    pub fn from_grid(
+        sheet: &Canvas,
+        glyph_size: usize,
+        scale: usize,
+        columns: usize,
+        first_char: u32,
+    ) -> Self {
+        let cell = glyph_size * scale;
+        let rows = sheet.height() / cell;
+        let count = rows * columns;
+        let mut glyphs = Vec::with_capacity(count);
+        for number in 0..count {
+            let (left, top) = (number % columns * cell, number / columns * cell);
+            let mut glyph = Vec::with_capacity(glyph_size * glyph_size);
+            for y in 0..glyph_size {
+                let row = sheet.row(top + y * scale);
+                for x in 0..glyph_size {
+                    let shade = match row[left + x * scale][0] {
+                        0 => 0,
+                        s if s < 200 => 1,
+                        _ => 2,
+                    };
+                    glyph.push(shade);
+                }
+            }
+            glyphs.push(glyph);
+        }
+        Self {
+            glyph_size,
+            first_char,
+            line_height: glyph_size + 2,
+            padding: 6,
+            shadow: [0, 0, 0, 255],
+            glyphs,
+        }
+    }
+
+    pub fn glyph_size(&self) -> usize {
+        self.glyph_size
+    }
+
+    /// Renders centered lines of text into an [`Image`], optionally over a padded box.
+    pub fn write(&self, text: &str, color: Color, back: Option<Pixel>) -> Image {
+        let lines: Vec<_> = text.lines().collect();
+        let longest = lines.iter().map(|line| line.chars().count()).max();
+        let padding = if back.is_some() { self.padding } else { 0 };
+        let width = longest.unwrap_or(0).max(1) * self.glyph_size + 2 * padding;
+        let height = lines.len().max(1) * self.line_height + 2 * padding;
+        let mut canvas = Canvas::new(width, height, back.unwrap_or_default());
+        let colors = [self.shadow, color.to_srgba().to_u8_array()];
+        for (row, line) in lines.iter().enumerate() {
+            self.center(
+                line,
+                [width / 2, padding + row * self.line_height],
+                colors,
+                &mut canvas,
+            );
+        }
+        canvas.into_image()
+    }
+
+    /// Draws a line centered horizontally on `middle`.
+    pub fn center(
+        &self,
+        line: &str,
+        [middle, top]: [usize; 2],
+        colors: [Pixel; 2],
+        canvas: &mut Canvas,
+    ) {
+        let left = middle.saturating_sub(line.chars().count() * self.glyph_size / 2);
+        self.put(line, [left, top], colors, canvas);
+    }
+
+    /// Draws a line with `[shadow, front]` pixel colours at `[left, top]`.
+    pub fn put(
+        &self,
+        line: &str,
+        [left, top]: [usize; 2],
+        [shadow, front]: [Pixel; 2],
+        canvas: &mut Canvas,
+    ) {
+        let size = self.glyph_size;
+        for (column, letter) in line.chars().enumerate() {
+            let number = (letter as u32).wrapping_sub(self.first_char) as usize;
+            let Some(glyph) = self.glyphs.get(number) else {
+                continue;
+            };
+            for y in 0..size {
+                let row = &mut canvas.row_mut(top + y)[left + column * size..];
+                let shades = &glyph[y * size..(y + 1) * size];
+                for (pixel, shade) in row.iter_mut().zip(shades) {
+                    match shade {
+                        1 => *pixel = shadow,
+                        2 => *pixel = front,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
