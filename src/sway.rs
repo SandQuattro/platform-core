@@ -5,8 +5,13 @@
 
 use std::f32::consts::TAU;
 
+use bevy::asset::{AssetPath, embedded_asset, embedded_path};
 use bevy::prelude::*;
+use bevy::render::render_resource::AsBindGroup;
+use bevy::shader::ShaderRef;
+use bevy::sprite_render::{AlphaMode2d, Material2d, Material2dPlugin};
 
+use crate::assets::Pixel;
 use crate::physics::PlatformerBody;
 
 /// Longer frames are cut, so that nothing jumps.
@@ -175,6 +180,109 @@ pub(crate) fn sway(
         sway.step(touch + wind, dt);
     }
     fronts.run(dt);
+}
+
+/// How a GPU-warped swaying sprite deforms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwayMode {
+    /// Bends from the top edge toward the free lower end (moss, vines, grass).
+    Bend,
+    /// Rotates smoothly around the top-center pivot (palms, fronds).
+    Turn,
+}
+
+/// GPU 2D material that smoothly bends or rotates a sprite at window resolution while
+/// keeping a static foreground occlusion mask on the original pixel grid.
+#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+pub struct SwayMaterial {
+    /// `(width, height, aside, mode)` where `mode` is `0.0` for [`SwayMode::Bend`] and
+    /// `1.0` for [`SwayMode::Turn`].
+    #[uniform(0)]
+    pub params: Vec4,
+    /// Sprite pixels in the top half (`0..height`) and static occlusion mask in the
+    /// bottom half (`height..2*height`).
+    #[texture(1)]
+    pub sheet: Handle<Image>,
+}
+
+impl SwayMaterial {
+    pub fn new(width: usize, height: usize, mode: SwayMode, sheet: Handle<Image>) -> Self {
+        Self {
+            params: Vec4::new(
+                width as f32,
+                height as f32,
+                0.0,
+                match mode {
+                    SwayMode::Bend => 0.0,
+                    SwayMode::Turn => 1.0,
+                },
+            ),
+            sheet,
+        }
+    }
+
+    pub fn set_aside(&mut self, aside: f32) {
+        self.params.z = aside;
+    }
+}
+
+impl Material2d for SwayMaterial {
+    fn fragment_shader() -> ShaderRef {
+        ShaderRef::Path(
+            AssetPath::from_path_buf(embedded_path!("sway.wgsl")).with_source("embedded"),
+        )
+    }
+
+    fn alpha_mode(&self) -> AlphaMode2d {
+        AlphaMode2d::Blend
+    }
+}
+
+/// Registers [`SwayMaterial`] and its embedded `sway.wgsl` shader. Add this in apps
+/// that render with Bevy's 2D pipeline (kept separate from [`crate::PlatformerCorePlugin`]
+/// so headless tests stay render-free).
+pub struct SwayRenderPlugin;
+
+impl Plugin for SwayRenderPlugin {
+    fn build(&self, app: &mut App) {
+        embedded_asset!(app, "sway.wgsl");
+        app.init_asset::<Mesh>()
+            .add_plugins(Material2dPlugin::<SwayMaterial>::default());
+    }
+}
+
+/// Packs sprite pixels (top half) and a static occlusion mask (bottom half) into one
+/// sheet image for [`SwayMaterial`].
+pub fn pack_occluded_sheet(pixels: &[Pixel], covered: &[bool]) -> Vec<Pixel> {
+    let mut combined = Vec::with_capacity(pixels.len() * 2);
+    combined.extend_from_slice(pixels);
+    combined.extend(
+        covered
+            .iter()
+            .map(|&is_covered| if is_covered { [255; 4] } else { [0; 4] }),
+    );
+    combined
+}
+
+/// Returns the displacement (right and down, in world pixels) of `pixel` inside a
+/// sprite of `size` under `mode` and tip displacement `aside`, matching `sway.wgsl`.
+pub fn sway_offset(size: UVec2, mode: SwayMode, aside: f32, pixel: UVec2) -> Vec2 {
+    let height = size.y as f32;
+    let p = Vec2::new(pixel.x as f32 + 0.5, pixel.y as f32 + 0.5);
+    match mode {
+        SwayMode::Bend => {
+            let along = (p.y / height).clamp(0.0, 1.0);
+            Vec2::new(aside * along.powf(1.5), 0.0)
+        }
+        SwayMode::Turn => {
+            let pivot = Vec2::new(size.x as f32 * 0.5, 0.0);
+            let d = p - pivot;
+            let angle = aside.atan2(height);
+            let (s, c) = angle.sin_cos();
+            let rotated = Vec2::new(d.x * c + d.y * s, -d.x * s + d.y * c);
+            rotated - d
+        }
+    }
 }
 
 #[cfg(test)]
