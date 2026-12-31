@@ -18,6 +18,7 @@ pub mod interact;
 pub mod json;
 pub mod ldtk;
 pub mod particles;
+pub mod pathing;
 pub mod physics;
 pub mod remote_assets;
 pub mod rope;
