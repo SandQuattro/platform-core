@@ -1,0 +1,774 @@
+//! Non-blocking UDP transport with reliable/unreliable channels, MTU chunking,
+//! `SessionId` filtering, ping keepalive, and LAN broadcast discovery.
+
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+
+use crate::input::MAX_LOCAL_PLAYERS;
+
+use super::interp::PingTracker;
+use super::lobby::{NetRole, PeerId, RoomAnnouncement};
+use super::wire::{Channel, MAX_CHUNK_PAYLOAD, PacketFrame, WireReader, WireWriter};
+
+/// Default UDP gameplay port.
+pub const DEFAULT_GAME_PORT: u16 = 7777;
+/// Default UDP broadcast discovery port for LAN room listing.
+pub const DEFAULT_DISCOVERY_PORT: u16 = 47777;
+const RETRANSMIT_INTERVAL: f64 = 0.10;
+const PING_INTERVAL: f64 = 1.0;
+const PEER_TIMEOUT: f64 = 10.0;
+const LAN_BEACON_INTERVAL: f64 = 1.0;
+const LAN_ROOM_TTL: f64 = 4.0;
+
+/// High-level events produced by [`UdpNetPeer::poll`].
+#[derive(Debug, Clone)]
+pub enum NetEvent {
+    PeerConnected {
+        peer: PeerId,
+        name: String,
+    },
+    PeerDisconnected {
+        peer: PeerId,
+        reason: String,
+    },
+    ConnectedToHost {
+        assigned_peer: PeerId,
+        session_id: u8,
+    },
+    ReliableMessage {
+        from: PeerId,
+        session_id: u8,
+        payload: Vec<u8>,
+    },
+    UnreliableMessage {
+        from: PeerId,
+        session_id: u8,
+        payload: Vec<u8>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct PendingReliable {
+    to: SocketAddr,
+    frame_bytes: Vec<u8>,
+    last_sent: f64,
+    attempts: u16,
+}
+
+#[derive(Debug, Clone)]
+struct ChunkAssembly {
+    total: usize,
+    parts: Vec<Option<Vec<u8>>>,
+    received: usize,
+    session_id: u8,
+    created_at: f64,
+}
+
+#[derive(Debug, Clone)]
+struct RemotePeer {
+    addr: SocketAddr,
+    name: String,
+    ping: PingTracker,
+    seen_reliable: HashSet<u32>,
+    assemblies: HashMap<u32, ChunkAssembly>,
+}
+
+/// Non-blocking UDP Host or Client peer with LAN discovery.
+pub struct UdpNetPeer {
+    role: NetRole,
+    socket: UdpSocket,
+    discovery_socket: Option<UdpSocket>,
+    local_addr: SocketAddr,
+    my_peer_id: PeerId,
+    local_name: String,
+    session_id: u8,
+    next_seq: u32,
+    peers_by_id: HashMap<PeerId, RemotePeer>,
+    addr_to_peer: HashMap<SocketAddr, PeerId>,
+    pending_reliable: HashMap<(SocketAddr, u32, u16), PendingReliable>,
+    /// Client-side host address while connecting / connected.
+    host_addr: Option<SocketAddr>,
+    client_connected: bool,
+    last_hello_sent: f64,
+    /// Host-side LAN beacon state.
+    beacon_meta: Option<(String, String, u8, bool)>,
+    last_beacon_sent: f64,
+    /// Discovered LAN rooms (Client / Browser).
+    lan_rooms: Vec<RoomAnnouncement>,
+    recv_buf: Vec<u8>,
+}
+
+impl UdpNetPeer {
+    /// Starts hosting a UDP session on `0.0.0.0:<port>` (pass `0` for ephemeral port).
+    pub fn host(
+        port: u16,
+        room_name: impl Into<String>,
+        local_name: impl Into<String>,
+    ) -> io::Result<Self> {
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
+        let socket = UdpSocket::bind(bind_addr)?;
+        socket.set_nonblocking(true)?;
+        let _ = socket.set_broadcast(true);
+        let local_addr = socket.local_addr()?;
+        Ok(Self {
+            role: NetRole::Host,
+            socket,
+            discovery_socket: None,
+            local_addr,
+            my_peer_id: PeerId::HOST,
+            local_name: local_name.into(),
+            session_id: 1,
+            next_seq: 1,
+            peers_by_id: HashMap::new(),
+            addr_to_peer: HashMap::new(),
+            pending_reliable: HashMap::new(),
+            host_addr: None,
+            client_connected: false,
+            last_hello_sent: -10.0,
+            beacon_meta: Some((room_name.into(), "CAMPAIGN".to_string(), 1, false)),
+            last_beacon_sent: -10.0,
+            lan_rooms: Vec::new(),
+            recv_buf: vec![0u8; 2048],
+        })
+    }
+
+    /// Connects as a Client to `host_addr` (binds an ephemeral local UDP port).
+    pub fn connect(host_addr: SocketAddr, local_name: impl Into<String>) -> io::Result<Self> {
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+        let socket = UdpSocket::bind(bind_addr)?;
+        socket.set_nonblocking(true)?;
+        let local_addr = socket.local_addr()?;
+        Ok(Self {
+            role: NetRole::Client,
+            socket,
+            discovery_socket: None,
+            local_addr,
+            my_peer_id: PeerId(0),
+            local_name: local_name.into(),
+            session_id: 0,
+            next_seq: 1,
+            peers_by_id: HashMap::new(),
+            addr_to_peer: HashMap::new(),
+            pending_reliable: HashMap::new(),
+            host_addr: Some(host_addr),
+            client_connected: false,
+            last_hello_sent: -10.0,
+            beacon_meta: None,
+            last_beacon_sent: -10.0,
+            lan_rooms: Vec::new(),
+            recv_buf: vec![0u8; 2048],
+        })
+    }
+
+    /// Opens a lightweight LAN browser listening for host beacons on `discovery_port`.
+    pub fn lan_browser(discovery_port: u16) -> io::Result<Self> {
+        let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))?;
+        socket.set_nonblocking(true)?;
+        let _ = socket.set_broadcast(true);
+        let local_addr = socket.local_addr()?;
+        let discovery_socket = UdpSocket::bind(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            discovery_port,
+        ))
+        .ok();
+        if let Some(ref ds) = discovery_socket {
+            let _ = ds.set_nonblocking(true);
+        }
+        Ok(Self {
+            role: NetRole::Offline,
+            socket,
+            discovery_socket,
+            local_addr,
+            my_peer_id: PeerId(0),
+            local_name: String::new(),
+            session_id: 0,
+            next_seq: 1,
+            peers_by_id: HashMap::new(),
+            addr_to_peer: HashMap::new(),
+            pending_reliable: HashMap::new(),
+            host_addr: None,
+            client_connected: false,
+            last_hello_sent: -10.0,
+            beacon_meta: None,
+            last_beacon_sent: -10.0,
+            lan_rooms: Vec::new(),
+            recv_buf: vec![0u8; 2048],
+        })
+    }
+
+    pub fn role(&self) -> NetRole {
+        self.role
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn my_peer_id(&self) -> PeerId {
+        self.my_peer_id
+    }
+
+    pub fn is_connected(&self) -> bool {
+        match self.role {
+            NetRole::Host => true,
+            NetRole::Client => self.client_connected,
+            NetRole::Offline => false,
+        }
+    }
+
+    pub fn session_id(&self) -> u8 {
+        self.session_id
+    }
+
+    /// Increments the session ID (`Connect.GetIncrementedSessionID`) on level transitions.
+    pub fn bump_session_id(&mut self) -> u8 {
+        self.session_id = self.session_id.wrapping_add(1).max(1);
+        self.session_id
+    }
+
+    pub fn set_session_id(&mut self, sid: u8) {
+        self.session_id = sid;
+    }
+
+    pub fn update_lan_beacon(
+        &mut self,
+        room_name: &str,
+        mode_tag: &str,
+        player_count: u8,
+        in_game: bool,
+    ) {
+        self.beacon_meta = Some((
+            room_name.to_string(),
+            mode_tag.to_string(),
+            player_count,
+            in_game,
+        ));
+    }
+
+    pub fn lan_rooms(&self) -> &[RoomAnnouncement] {
+        &self.lan_rooms
+    }
+
+    pub fn connected_peers(&self) -> Vec<PeerId> {
+        let mut ids: Vec<PeerId> = self.peers_by_id.keys().copied().collect();
+        ids.sort();
+        ids
+    }
+
+    pub fn peer_rtt_ms(&self, peer: PeerId) -> u16 {
+        self.peers_by_id
+            .get(&peer)
+            .map_or(0, |p| p.ping.rtt_ms.round().clamp(0.0, 9999.0) as u16)
+    }
+
+    pub fn peer_name(&self, peer: PeerId) -> Option<&str> {
+        self.peers_by_id.get(&peer).map(|p| p.name.as_str())
+    }
+
+    /// Sends a graceful `Bye` notice to all connected peers.
+    pub fn disconnect(&mut self) {
+        let frame = PacketFrame {
+            channel: Channel::Bye,
+            session_id: self.session_id,
+            ignore_session: true,
+            seq: self.alloc_seq(),
+            chunk_idx: 0,
+            chunk_total: 1,
+            payload: Vec::new(),
+        }
+        .encode();
+        for peer in self.peers_by_id.values() {
+            let _ = self.socket.send_to(&frame, peer.addr);
+        }
+        if let Some(addr) = self.host_addr {
+            let _ = self.socket.send_to(&frame, addr);
+        }
+        self.peers_by_id.clear();
+        self.addr_to_peer.clear();
+        self.pending_reliable.clear();
+        self.client_connected = false;
+    }
+
+    /// Sends an unreliable datagram (dropped if > `MAX_CHUNK_PAYLOAD`).
+    pub fn send_unreliable(&mut self, target: PeerId, payload: &[u8], ignore_session: bool) {
+        let Some(addr) = self.target_addr(target) else {
+            return;
+        };
+        let frame = PacketFrame {
+            channel: Channel::Unreliable,
+            session_id: self.session_id,
+            ignore_session,
+            seq: self.alloc_seq(),
+            chunk_idx: 0,
+            chunk_total: 1,
+            payload: payload.to_vec(),
+        }
+        .encode();
+        let _ = self.socket.send_to(&frame, addr);
+    }
+
+    /// Broadcasts an unreliable datagram to all connected remote peers.
+    pub fn broadcast_unreliable(&mut self, payload: &[u8], ignore_session: bool) {
+        let peers = self.connected_peers();
+        for p in peers {
+            self.send_unreliable(p, payload, ignore_session);
+        }
+    }
+
+    /// Sends a reliable message (automatically split into MTU-safe chunks if needed).
+    pub fn send_reliable(
+        &mut self,
+        target: PeerId,
+        payload: &[u8],
+        ignore_session: bool,
+        now: f64,
+    ) {
+        let Some(addr) = self.target_addr(target) else {
+            return;
+        };
+        let seq = self.alloc_seq();
+        let chunks: Vec<&[u8]> = if payload.is_empty() {
+            vec![&[]]
+        } else {
+            payload.chunks(MAX_CHUNK_PAYLOAD).collect()
+        };
+        let total = chunks.len() as u16;
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            let frame_bytes = PacketFrame {
+                channel: Channel::Reliable,
+                session_id: self.session_id,
+                ignore_session,
+                seq,
+                chunk_idx: idx as u16,
+                chunk_total: total,
+                payload: chunk.to_vec(),
+            }
+            .encode();
+            let _ = self.socket.send_to(&frame_bytes, addr);
+            self.pending_reliable.insert(
+                (addr, seq, idx as u16),
+                PendingReliable {
+                    to: addr,
+                    frame_bytes,
+                    last_sent: now,
+                    attempts: 1,
+                },
+            );
+        }
+    }
+
+    /// Broadcasts a reliable message to all connected remote peers.
+    pub fn broadcast_reliable(&mut self, payload: &[u8], ignore_session: bool, now: f64) {
+        let peers = self.connected_peers();
+        for p in peers {
+            self.send_reliable(p, payload, ignore_session, now);
+        }
+    }
+
+    /// Polls incoming UDP packets, drives reliable retransmits, heartbeats,
+    /// disconnect timeouts, and LAN beacons.
+    pub fn poll(&mut self, now: f64) -> Vec<NetEvent> {
+        let mut events = Vec::new();
+
+        // 1. Client handshake retry while awaiting `Welcome`.
+        if self.role == NetRole::Client
+            && !self.client_connected
+            && let Some(host_addr) = self.host_addr
+            && now - self.last_hello_sent >= 0.35
+        {
+            self.last_hello_sent = now;
+            let mut w = WireWriter::with_capacity(32);
+            w.write_str(&self.local_name);
+            let frame = PacketFrame {
+                channel: Channel::Hello,
+                session_id: 0,
+                ignore_session: true,
+                seq: self.alloc_seq(),
+                chunk_idx: 0,
+                chunk_total: 1,
+                payload: w.into_bytes(),
+            }
+            .encode();
+            let _ = self.socket.send_to(&frame, host_addr);
+        }
+
+        // 2. Host LAN discovery broadcast.
+        if self.role == NetRole::Host
+            && now - self.last_beacon_sent >= LAN_BEACON_INTERVAL
+            && let Some((ref name, ref mode, count, in_game)) = self.beacon_meta
+        {
+            self.last_beacon_sent = now;
+            let ann = RoomAnnouncement {
+                host_addr: self.local_addr,
+                game_port: self.local_addr.port(),
+                room_name: name.clone(),
+                mode_tag: mode.clone(),
+                player_count: count,
+                max_players: MAX_LOCAL_PLAYERS as u8,
+                in_game,
+                last_seen: now,
+            };
+            let frame = PacketFrame {
+                channel: Channel::LanBeacon,
+                session_id: self.session_id,
+                ignore_session: true,
+                seq: 0,
+                chunk_idx: 0,
+                chunk_total: 1,
+                payload: ann.encode_beacon(),
+            }
+            .encode();
+            let bcast = SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), DEFAULT_DISCOVERY_PORT);
+            let _ = self.socket.send_to(&frame, bcast);
+            // Also send to loopback so two instances on the same Mac see each other!
+            let loop_addr =
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_DISCOVERY_PORT);
+            let _ = self.socket.send_to(&frame, loop_addr);
+        }
+
+        // 3. Drain discovery socket (if browsing LAN).
+        if let Some(ref ds) = self.discovery_socket {
+            let mut dbuf = [0u8; 512];
+            while let Ok((len, sender)) = ds.recv_from(&mut dbuf) {
+                if let Some(frame) = PacketFrame::decode(&dbuf[..len])
+                    && frame.channel == Channel::LanBeacon
+                    && let Some(ann) = RoomAnnouncement::decode_beacon(sender, &frame.payload, now)
+                {
+                    let key = ann.connect_addr();
+                    if let Some(existing) =
+                        self.lan_rooms.iter_mut().find(|r| r.connect_addr() == key)
+                    {
+                        *existing = ann;
+                    } else {
+                        self.lan_rooms.push(ann);
+                    }
+                }
+            }
+            self.lan_rooms.retain(|r| now - r.last_seen <= LAN_ROOM_TTL);
+        }
+
+        // 4. Drain main gameplay socket.
+        loop {
+            let mut buf = [0u8; 2048];
+            let (len, sender) = match self.socket.recv_from(&mut buf) {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            };
+            self.recv_buf.clear();
+            self.recv_buf.extend_from_slice(&buf[..len]);
+            let Some(frame) = PacketFrame::decode(&self.recv_buf) else {
+                continue;
+            };
+            self.handle_frame(sender, frame, now, &mut events);
+        }
+
+        // 5. Retransmit unacked reliable packets.
+        for pending in self.pending_reliable.values_mut() {
+            if now - pending.last_sent >= RETRANSMIT_INTERVAL {
+                pending.last_sent = now;
+                pending.attempts = pending.attempts.saturating_add(1);
+                let _ = self.socket.send_to(&pending.frame_bytes, pending.to);
+            }
+        }
+        // Drop orphaned reliable entries for peers that are no longer connected.
+        let active_addrs: HashSet<SocketAddr> = self.peers_by_id.values().map(|p| p.addr).collect();
+        self.pending_reliable
+            .retain(|(addr, _, _), p| active_addrs.contains(addr) && p.attempts < 100);
+
+        // 6. Send periodic pings and check peer timeouts.
+        let mut timed_out = Vec::new();
+        let peer_ids: Vec<PeerId> = self.peers_by_id.keys().copied().collect();
+        for pid in peer_ids {
+            let Some(peer) = self.peers_by_id.get_mut(&pid) else {
+                continue;
+            };
+            if peer.ping.is_timed_out(now, PEER_TIMEOUT) {
+                timed_out.push(pid);
+                continue;
+            }
+            if now - peer.ping.last_ping_sent >= PING_INTERVAL {
+                peer.ping.last_ping_sent = now;
+                let addr = peer.addr;
+                let mut w = WireWriter::with_capacity(8);
+                w.write_f64(now);
+                let frame = PacketFrame {
+                    channel: Channel::Ping,
+                    session_id: self.session_id,
+                    ignore_session: true,
+                    seq: 0,
+                    chunk_idx: 0,
+                    chunk_total: 1,
+                    payload: w.into_bytes(),
+                }
+                .encode();
+                let _ = self.socket.send_to(&frame, addr);
+            }
+        }
+        for pid in timed_out {
+            if let Some(removed) = self.peers_by_id.remove(&pid) {
+                self.addr_to_peer.remove(&removed.addr);
+                if self.role == NetRole::Client && pid == PeerId::HOST {
+                    self.client_connected = false;
+                }
+                events.push(NetEvent::PeerDisconnected {
+                    peer: pid,
+                    reason: "timed out".to_string(),
+                });
+            }
+        }
+
+        events
+    }
+
+    fn alloc_seq(&mut self) -> u32 {
+        let s = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        s
+    }
+
+    fn target_addr(&self, target: PeerId) -> Option<SocketAddr> {
+        self.peers_by_id.get(&target).map(|p| p.addr)
+    }
+
+    fn alloc_client_peer_id(&self) -> Option<PeerId> {
+        (1..MAX_LOCAL_PLAYERS as u8)
+            .map(PeerId)
+            .find(|pid| !self.peers_by_id.contains_key(pid))
+    }
+
+    fn send_ack(&self, to: SocketAddr, seq: u32, chunk_idx: u16) {
+        let frame = PacketFrame {
+            channel: Channel::Ack,
+            session_id: self.session_id,
+            ignore_session: true,
+            seq,
+            chunk_idx,
+            chunk_total: 1,
+            payload: Vec::new(),
+        }
+        .encode();
+        let _ = self.socket.send_to(&frame, to);
+    }
+
+    fn handle_frame(
+        &mut self,
+        sender: SocketAddr,
+        frame: PacketFrame,
+        now: f64,
+        events: &mut Vec<NetEvent>,
+    ) {
+        match frame.channel {
+            Channel::Hello => {
+                if self.role != NetRole::Host {
+                    return;
+                }
+                let name = WireReader::new(&frame.payload)
+                    .read_str()
+                    .unwrap_or_else(|| "Bro".to_string());
+                let peer_id = if let Some(&existing) = self.addr_to_peer.get(&sender) {
+                    if let Some(p) = self.peers_by_id.get_mut(&existing) {
+                        p.ping.record_heard(now);
+                    }
+                    existing
+                } else if let Some(pid) = self.alloc_client_peer_id() {
+                    self.addr_to_peer.insert(sender, pid);
+                    self.peers_by_id.insert(
+                        pid,
+                        RemotePeer {
+                            addr: sender,
+                            name: name.clone(),
+                            ping: PingTracker::new(now),
+                            seen_reliable: HashSet::new(),
+                            assemblies: HashMap::new(),
+                        },
+                    );
+                    events.push(NetEvent::PeerConnected { peer: pid, name });
+                    pid
+                } else {
+                    return;
+                };
+                let mut w = WireWriter::with_capacity(4);
+                w.write_u8(peer_id.0);
+                w.write_u8(self.session_id);
+                let welcome = PacketFrame {
+                    channel: Channel::Welcome,
+                    session_id: self.session_id,
+                    ignore_session: true,
+                    seq: self.alloc_seq(),
+                    chunk_idx: 0,
+                    chunk_total: 1,
+                    payload: w.into_bytes(),
+                }
+                .encode();
+                let _ = self.socket.send_to(&welcome, sender);
+            }
+            Channel::Welcome => {
+                if self.role != NetRole::Client || self.host_addr != Some(sender) {
+                    return;
+                }
+                let mut r = WireReader::new(&frame.payload);
+                let Some(assigned) = r.read_u8() else {
+                    return;
+                };
+                let Some(sid) = r.read_u8() else {
+                    return;
+                };
+                if !self.client_connected {
+                    self.client_connected = true;
+                    self.my_peer_id = PeerId(assigned);
+                    self.session_id = sid;
+                    self.addr_to_peer.insert(sender, PeerId::HOST);
+                    self.peers_by_id.insert(
+                        PeerId::HOST,
+                        RemotePeer {
+                            addr: sender,
+                            name: "HOST".to_string(),
+                            ping: PingTracker::new(now),
+                            seen_reliable: HashSet::new(),
+                            assemblies: HashMap::new(),
+                        },
+                    );
+                    events.push(NetEvent::ConnectedToHost {
+                        assigned_peer: self.my_peer_id,
+                        session_id: sid,
+                    });
+                }
+            }
+            Channel::Ack => {
+                self.pending_reliable
+                    .remove(&(sender, frame.seq, frame.chunk_idx));
+                if let Some(&pid) = self.addr_to_peer.get(&sender)
+                    && let Some(peer) = self.peers_by_id.get_mut(&pid)
+                {
+                    peer.ping.record_heard(now);
+                }
+            }
+            Channel::Ping => {
+                if let Some(&pid) = self.addr_to_peer.get(&sender)
+                    && let Some(peer) = self.peers_by_id.get_mut(&pid)
+                {
+                    peer.ping.record_heard(now);
+                }
+                let pong = PacketFrame {
+                    channel: Channel::Pong,
+                    session_id: self.session_id,
+                    ignore_session: true,
+                    seq: 0,
+                    chunk_idx: 0,
+                    chunk_total: 1,
+                    payload: frame.payload,
+                }
+                .encode();
+                let _ = self.socket.send_to(&pong, sender);
+            }
+            Channel::Pong => {
+                if let Some(&pid) = self.addr_to_peer.get(&sender)
+                    && let Some(peer) = self.peers_by_id.get_mut(&pid)
+                    && let Some(sent_at) = WireReader::new(&frame.payload).read_f64()
+                {
+                    peer.ping.record_pong(sent_at, now);
+                }
+            }
+            Channel::Bye => {
+                if let Some(pid) = self.addr_to_peer.remove(&sender) {
+                    self.peers_by_id.remove(&pid);
+                    if self.role == NetRole::Client && pid == PeerId::HOST {
+                        self.client_connected = false;
+                    }
+                    events.push(NetEvent::PeerDisconnected {
+                        peer: pid,
+                        reason: "left".to_string(),
+                    });
+                }
+            }
+            Channel::Unreliable => {
+                let Some(&pid) = self.addr_to_peer.get(&sender) else {
+                    return;
+                };
+                if let Some(peer) = self.peers_by_id.get_mut(&pid) {
+                    peer.ping.record_heard(now);
+                }
+                if !frame.ignore_session
+                    && self.session_id != 0
+                    && frame.session_id != self.session_id
+                {
+                    return;
+                }
+                events.push(NetEvent::UnreliableMessage {
+                    from: pid,
+                    session_id: frame.session_id,
+                    payload: frame.payload,
+                });
+            }
+            Channel::Reliable => {
+                let Some(&pid) = self.addr_to_peer.get(&sender) else {
+                    return;
+                };
+                // Always ACK immediately so sender stops retransmitting even if duplicate.
+                self.send_ack(sender, frame.seq, frame.chunk_idx);
+                let Some(peer) = self.peers_by_id.get_mut(&pid) else {
+                    return;
+                };
+                peer.ping.record_heard(now);
+                if peer.seen_reliable.contains(&frame.seq) {
+                    return;
+                }
+                if !frame.ignore_session
+                    && self.session_id != 0
+                    && frame.session_id != self.session_id
+                {
+                    return;
+                }
+                if frame.chunk_total <= 1 {
+                    peer.seen_reliable.insert(frame.seq);
+                    if peer.seen_reliable.len() > 2048 {
+                        let min_keep = frame.seq.saturating_sub(1024);
+                        peer.seen_reliable.retain(|&s| s >= min_keep);
+                    }
+                    events.push(NetEvent::ReliableMessage {
+                        from: pid,
+                        session_id: frame.session_id,
+                        payload: frame.payload,
+                    });
+                } else {
+                    let total = frame.chunk_total as usize;
+                    let idx = frame.chunk_idx as usize;
+                    if idx >= total {
+                        return;
+                    }
+                    let asm = peer
+                        .assemblies
+                        .entry(frame.seq)
+                        .or_insert_with(|| ChunkAssembly {
+                            total,
+                            parts: vec![None; total],
+                            received: 0,
+                            session_id: frame.session_id,
+                            created_at: now,
+                        });
+                    if asm.parts[idx].is_none() {
+                        asm.parts[idx] = Some(frame.payload);
+                        asm.received += 1;
+                    }
+                    if asm.received == asm.total {
+                        let done = peer.assemblies.remove(&frame.seq).unwrap();
+                        peer.seen_reliable.insert(frame.seq);
+                        let mut full = Vec::new();
+                        for part in done.parts.into_iter().flatten() {
+                            full.extend_from_slice(&part);
+                        }
+                        events.push(NetEvent::ReliableMessage {
+                            from: pid,
+                            session_id: done.session_id,
+                            payload: full,
+                        });
+                    }
+                    peer.assemblies.retain(|_, a| now - a.created_at < 10.0);
+                }
+            }
+            Channel::LanBeacon | Channel::LanProbe => {}
+        }
+    }
+}

@@ -19,6 +19,7 @@ pub mod input;
 pub mod interact;
 pub mod json;
 pub mod ldtk;
+pub mod net;
 pub mod particles;
 pub mod pathing;
 pub mod physics;

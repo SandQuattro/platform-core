@@ -1,0 +1,29 @@
+//! Reusable LAN & Direct-IP UDP multiplayer primitives for 2D platformers.
+//!
+//! Models a Broforce-style Listen-Server architecture (`ConnectionLayer`,
+//! `RPCBatcher`, `SyncController`, `NetworkObject.RunSync`, `ChatSystem`)
+//! without external networking dependencies:
+//! - Non-blocking `std::net::UdpSocket` with `Reliable` (ACK + retransmit +
+//!   MTU chunking) and `Unreliable` (high-frequency inputs/snapshots) channels.
+//! - Byte `session_id` (`SID`) filtering to discard stale packets across level
+//!   transitions.
+//! - UDP broadcast LAN room discovery (`RoomAnnouncement`) + Direct-IP connect.
+//! - Timestamped [`InterpBuffer`] for smooth remote-entity interpolation.
+//! - [`NetLobbyState`] (4-slot host/client roster) and fading [`NetChatLog`].
+
+pub mod interp;
+pub mod lobby;
+pub mod transport;
+pub mod wire;
+
+#[cfg(test)]
+mod tests;
+
+pub use interp::{InterpBuffer, NetLerp, PingTracker};
+pub use lobby::{
+    NetChatEntry, NetChatLog, NetLobbySlot, NetLobbyState, NetRole, PeerId, RoomAnnouncement,
+};
+pub use transport::{DEFAULT_DISCOVERY_PORT, DEFAULT_GAME_PORT, NetEvent, UdpNetPeer};
+pub use wire::{
+    Channel, MAX_CHUNK_PAYLOAD, PacketFrame, WireReader, WireWriter, rle_decode, rle_encode,
+};
