@@ -215,6 +215,97 @@ pub(crate) fn hum(
     }
 }
 
+/// Linear hush/fade envelope for background music channels (`hush` in `0.0..=1.0`,
+/// where `0.0` is full volume and `1.0` is silent).
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct MusicFade {
+    /// Attenuation fraction in `0.0..=1.0` (`0.0` = full volume, `1.0` = silent).
+    pub hush: f32,
+    /// Rate of change of [`Self::hush`] per second (positive fades out, negative fades in).
+    pub rate: f32,
+}
+
+impl MusicFade {
+    pub const fn new(hush: f32, rate: f32) -> Self {
+        Self { hush, rate }
+    }
+
+    /// Advances the fade envelope by `dt` seconds.
+    pub fn step(&mut self, dt: f32) {
+        self.hush = (self.hush + self.rate * dt).clamp(0.0, 1.0);
+    }
+
+    /// Linear gain multiplier in `0.0..=1.0` (`1.0 - hush`).
+    pub fn gain(&self) -> f32 {
+        (1.0 - self.hush).clamp(0.0, 1.0)
+    }
+
+    /// Starts fading out toward silence at `rate` per second.
+    pub fn fade_out(&mut self, rate: f32) {
+        self.rate = rate.abs();
+    }
+
+    /// Starts fading in toward full volume at `rate` per second.
+    pub fn fade_in(&mut self, rate: f32) {
+        self.rate = -rate.abs();
+    }
+
+    /// Resets immediately to full volume with no active fade.
+    pub fn reset(&mut self) {
+        self.hush = 0.0;
+        self.rate = 0.0;
+    }
+
+    /// Returns `true` while fading toward silence.
+    pub fn is_fading_out(&self) -> bool {
+        self.rate > 0.0
+    }
+
+    /// Returns `true` when any fade rate is active.
+    pub fn is_active(&self) -> bool {
+        self.rate != 0.0
+    }
+}
+
+/// Despawns all active entities marked with `M` and spawns a new music track when
+/// `clip` is `Some`.
+pub fn replace_music_track<M: Component + Default>(
+    commands: &mut Commands,
+    existing: &Query<(Entity, Option<&mut AudioSink>), With<M>>,
+    clip: Option<Handle<AudioSource>>,
+    looped: bool,
+    volume: f32,
+) {
+    for (entity, _) in existing {
+        commands.entity(entity).try_despawn();
+    }
+    if let Some(clip) = clip {
+        let playback = if looped {
+            PlaybackSettings::LOOP
+        } else {
+            PlaybackSettings::ONCE
+        };
+        commands.spawn((
+            AudioPlayer::new(clip),
+            playback.with_volume(Volume::Linear(volume.max(0.0))),
+            M::default(),
+        ));
+    }
+}
+
+/// Updates the linear volume of all active audio sinks marked with `M`.
+pub fn set_music_volume<M: Component>(
+    existing: &mut Query<(Entity, Option<&mut AudioSink>), With<M>>,
+    volume: f32,
+) {
+    let target = Volume::Linear(volume.max(0.0));
+    for (_, sink) in existing.iter_mut() {
+        if let Some(mut sink) = sink {
+            sink.set_volume(target);
+        }
+    }
+}
+
 /// What sounds when the game time stops goes on with it. A sound that starts during the
 /// pause, of a menu for example, is heard.
 pub(crate) fn hold_sounds(
@@ -241,6 +332,7 @@ pub(crate) mod tests {
     use crate::PlatformerCorePlugin;
     use crate::cutscene::{CutsceneLibrary, PlayCutsceneEvent, parse_cutscene_json};
     use bevy::audio::Decodable;
+    use bevy::ecs::system::RunSystemOnce;
 
     /// Everything within 100 pixels of the camera is heard in full, and nothing beyond
     /// 300.
@@ -553,5 +645,79 @@ pub(crate) mod tests {
                 decode(&bytes);
             }
         }
+    }
+
+    #[derive(Component, Default)]
+    struct TestMusic;
+
+    #[test]
+    fn music_fade_steps_clamps_and_computes_gain() {
+        let mut fade = MusicFade::default();
+        assert_eq!(fade.gain(), 1.0);
+        assert!(!fade.is_active());
+
+        fade.fade_out(0.5);
+        assert!(fade.is_fading_out());
+        fade.step(1.0);
+        assert!((fade.hush - 0.5).abs() < 1e-5);
+        assert!((fade.gain() - 0.5).abs() < 1e-5);
+
+        fade.step(2.0);
+        assert_eq!(fade.hush, 1.0);
+        assert_eq!(fade.gain(), 0.0);
+
+        fade.fade_in(1.0);
+        assert!(!fade.is_fading_out());
+        fade.step(0.25);
+        assert!((fade.gain() - 0.25).abs() < 1e-5);
+
+        fade.reset();
+        assert_eq!(fade.gain(), 1.0);
+        assert!(!fade.is_active());
+    }
+
+    #[test]
+    fn replace_music_track_swaps_entities_and_clears_on_none() {
+        let mut app = App::new();
+        let a = clip(10);
+        let b = clip(20);
+        let run = |app: &mut App, next: Option<Handle<AudioSource>>, looped: bool, vol: f32| {
+            app.world_mut()
+                .run_system_once(
+                    move |mut commands: Commands,
+                          existing: Query<(Entity, Option<&mut AudioSink>), With<TestMusic>>| {
+                        replace_music_track(&mut commands, &existing, next.clone(), looped, vol);
+                    },
+                )
+                .unwrap();
+        };
+
+        run(&mut app, Some(a.clone()), true, 0.4);
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<&AudioPlayer, With<TestMusic>>()
+                .iter(app.world())
+                .count(),
+            1
+        );
+
+        run(&mut app, Some(b.clone()), false, 0.6);
+        let players: Vec<_> = app
+            .world_mut()
+            .query_filtered::<(&AudioPlayer, &PlaybackSettings), With<TestMusic>>()
+            .iter(app.world())
+            .collect();
+        assert_eq!(players.len(), 1);
+        assert_eq!(players[0].0.0, b);
+        assert!(matches!(players[0].1.mode, bevy::audio::PlaybackMode::Once));
+
+        run(&mut app, None, true, 0.0);
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<&AudioPlayer, With<TestMusic>>()
+                .iter(app.world())
+                .count(),
+            0
+        );
     }
 }
