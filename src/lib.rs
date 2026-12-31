@@ -5,6 +5,7 @@ pub mod assets;
 pub mod bridge;
 pub mod camera;
 pub mod capture;
+pub mod coop;
 pub mod curve;
 pub mod cutscene;
 pub mod destruct;

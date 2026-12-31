@@ -346,6 +346,34 @@ impl LocalInputSlots {
             .position(|d| *d == Some(InputDevice::Gamepad(pad)))
     }
 
+    /// Returns the slot index currently assigned to keyboard `scheme`, if any.
+    pub fn slot_for_keyboard(&self, scheme: u8) -> Option<usize> {
+        self.devices.iter().position(|d| {
+            *d == Some(InputDevice::Keyboard(scheme))
+                || (scheme == 0 && *d == Some(InputDevice::KeyboardAndAnyGamepad))
+        })
+    }
+
+    /// Returns the input device currently assigned to `slot`.
+    pub fn device_for(&self, slot: usize) -> Option<InputDevice> {
+        self.devices.get(slot).copied().flatten()
+    }
+
+    /// Assigns split-keyboard `scheme` (e.g. `1` for P2 WASD) to the first open
+    /// slot, converting slot 0 from [`InputDevice::KeyboardAndAnyGamepad`] to
+    /// [`InputDevice::Keyboard(0)`] so P1 and P2 keyboards do not overlap.
+    pub fn join_keyboard(&mut self, scheme: u8) -> Option<usize> {
+        if let Some(existing) = self.slot_for_keyboard(scheme) {
+            return Some(existing);
+        }
+        if self.devices[0] == Some(InputDevice::KeyboardAndAnyGamepad) {
+            self.devices[0] = Some(InputDevice::Keyboard(0));
+        }
+        let open = self.devices.iter().position(Option::is_none)?;
+        self.devices[open] = Some(InputDevice::Keyboard(scheme));
+        Some(open)
+    }
+
     /// Assigns `pad` to the first open slot (converting slot 0 from
     /// [`InputDevice::KeyboardAndAnyGamepad`] to [`InputDevice::Keyboard(0)`] once
     /// a second player joins on a gamepad). Returns the assigned slot index.
@@ -361,16 +389,68 @@ impl LocalInputSlots {
         Some(open)
     }
 
+    /// Clears `slot` (cannot remove slot 0 if it is the sole active slot). When
+    /// only slot 0 remains on `Keyboard(0)`, restores `KeyboardAndAnyGamepad`.
+    pub fn leave_slot(&mut self, slot: usize) -> bool {
+        if slot == 0 || slot >= MAX_LOCAL_PLAYERS || self.devices[slot].is_none() {
+            return false;
+        }
+        self.devices[slot] = None;
+        if self.active_count() == 1 && self.devices[0] == Some(InputDevice::Keyboard(0)) {
+            self.devices[0] = Some(InputDevice::KeyboardAndAnyGamepad);
+        }
+        true
+    }
+
     /// Removes a disconnected gamepad from its slot.
     pub fn remove_gamepad(&mut self, pad: Entity) {
         if let Some(slot) = self.slot_for_gamepad(pad) {
             self.devices[slot] = None;
+            if self.active_count() == 1 && self.devices[0] == Some(InputDevice::Keyboard(0)) {
+                self.devices[0] = Some(InputDevice::KeyboardAndAnyGamepad);
+            }
         }
     }
 
     /// Number of active local player slots.
     pub fn active_count(&self) -> usize {
         self.devices.iter().filter(|d| d.is_some()).count()
+    }
+}
+
+/// Per-frame game-specific input snapshots for up to [`MAX_LOCAL_PLAYERS`] slots.
+#[derive(Resource, Debug, Clone, PartialEq)]
+pub struct CoopInputs<T> {
+    pub slots: [T; MAX_LOCAL_PLAYERS],
+}
+
+impl<T: Default> Default for CoopInputs<T> {
+    fn default() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| T::default()),
+        }
+    }
+}
+
+impl<T> CoopInputs<T> {
+    #[inline]
+    pub fn get(&self, slot: u8) -> &T {
+        &self.slots[(slot as usize).min(MAX_LOCAL_PLAYERS - 1)]
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, slot: u8) -> &mut T {
+        &mut self.slots[(slot as usize).min(MAX_LOCAL_PLAYERS - 1)]
+    }
+
+    #[inline]
+    pub fn primary(&self) -> &T {
+        &self.slots[0]
+    }
+
+    #[inline]
+    pub fn primary_mut(&mut self) -> &mut T {
+        &mut self.slots[0]
     }
 }
 
@@ -435,5 +515,18 @@ mod tests {
         slots.remove_gamepad(p2);
         assert_eq!(slots.slot_for_gamepad(p2), None);
         assert_eq!(slots.active_count(), 2);
+        assert!(slots.leave_slot(2));
+        assert_eq!(slots.active_count(), 1);
+        assert_eq!(slots.devices[0], Some(InputDevice::KeyboardAndAnyGamepad));
+
+        assert_eq!(slots.join_keyboard(1), Some(1));
+        assert_eq!(slots.device_for(0), Some(InputDevice::Keyboard(0)));
+        assert_eq!(slots.device_for(1), Some(InputDevice::Keyboard(1)));
+        assert_eq!(slots.slot_for_keyboard(1), Some(1));
+
+        let mut coop = CoopInputs::<u32>::default();
+        *coop.get_mut(1) = 42;
+        assert_eq!(*coop.primary(), 0);
+        assert_eq!(*coop.get(1), 42);
     }
 }

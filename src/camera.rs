@@ -171,11 +171,24 @@ pub fn update_platformer_camera(
     let Some(world_map) = world_map else {
         return;
     };
-    let Some((body, _)) = targets
-        .iter()
-        .find(|(_, tag)| tag.is_some())
-        .or_else(|| targets.iter().next())
-    else {
+    let mut tagged_positions = Vec::new();
+    let mut single_facing = None;
+    for (body, tag) in &targets {
+        if tag.is_some() {
+            tagged_positions.push(body.pos);
+            single_facing = Some(body.facing);
+        }
+    }
+    let (target_pos, target_facing) = if tagged_positions.len() == 1 {
+        (tagged_positions[0], single_facing.unwrap_or(0.0))
+    } else if tagged_positions.len() > 1 {
+        let Some(center) = crate::coop::coop_camera_focus(tagged_positions, None) else {
+            return;
+        };
+        (center, 0.0)
+    } else if let Some((body, _)) = targets.iter().next() {
+        (body.pos, body.facing)
+    } else {
         return;
     };
     let Some((camera, projection, mut transform)) = cameras.iter_mut().next() else {
@@ -196,7 +209,7 @@ pub fn update_platformer_camera(
         } => {
             rig.current_room = None;
             rig.transition = None;
-            let focus = body.pos + lookahead * Vec2::new(body.facing, 1.0);
+            let focus = target_pos + lookahead * Vec2::new(target_facing, 1.0);
             let offset = focus - rig.settled_pos;
             let excess = offset - offset.clamp(-deadzone, deadzone);
             let next = rig.settled_pos + excess * (1.0 - (-smoothing * dt).exp());
@@ -204,7 +217,7 @@ pub fn update_platformer_camera(
         }
         CameraMode::RoomSnap { transition_secs } => {
             let rooms = &world_map.rooms;
-            if let Some(found) = find_room_for_point(rooms, body.pos, world_size)
+            if let Some(found) = find_room_for_point(rooms, target_pos, world_size)
                 && rig.current_room.as_ref() != Some(&found.id)
             {
                 // The first room is shown at once: there is nothing to pan from.
@@ -224,7 +237,7 @@ pub fn update_platformer_camera(
                 .iter()
                 .find(|room| rig.current_room.as_ref() == Some(&room.id));
             let (min, max) = room.map_or((Vec2::ZERO, world_size), |room| (room.min, room.max));
-            let target = clamp_view(body.pos, view, min, max);
+            let target = clamp_view(target_pos, view, min, max);
 
             let mut next = target;
             if let Some(pan) = rig.transition.as_mut() {
