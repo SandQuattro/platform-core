@@ -9,6 +9,7 @@ pub mod curve;
 pub mod cutscene;
 pub mod destruct;
 pub mod distortion;
+pub mod health_bar;
 pub mod hot_reload;
 pub mod interact;
 pub mod json;
