@@ -22,6 +22,7 @@ pub mod sound;
 pub mod sway;
 pub mod tiled;
 pub mod tilemap;
+pub mod window;
 
 use bevy::prelude::*;
 
