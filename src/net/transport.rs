@@ -94,7 +94,10 @@ pub struct UdpNetPeer {
     /// Host-side LAN beacon state.
     beacon_meta: Option<(String, String, u8, bool)>,
     last_beacon_sent: f64,
-    /// Discovered LAN rooms (Client / Browser).
+    /// Unicast probe targets (e.g. Tailscale peers) queried periodically by browsers.
+    probe_targets: Vec<SocketAddr>,
+    last_probe_sent: f64,
+    /// Discovered LAN & Tailscale rooms (Client / Browser).
     lan_rooms: Vec<RoomAnnouncement>,
     recv_buf: Vec<u8>,
 }
@@ -128,6 +131,8 @@ impl UdpNetPeer {
             last_hello_sent: -10.0,
             beacon_meta: Some((room_name.into(), "CAMPAIGN".to_string(), 1, false)),
             last_beacon_sent: -10.0,
+            probe_targets: Vec::new(),
+            last_probe_sent: -10.0,
             lan_rooms: Vec::new(),
             recv_buf: vec![0u8; 2048],
         })
@@ -156,6 +161,8 @@ impl UdpNetPeer {
             last_hello_sent: -10.0,
             beacon_meta: None,
             last_beacon_sent: -10.0,
+            probe_targets: Vec::new(),
+            last_probe_sent: -10.0,
             lan_rooms: Vec::new(),
             recv_buf: vec![0u8; 2048],
         })
@@ -192,6 +199,8 @@ impl UdpNetPeer {
             last_hello_sent: -10.0,
             beacon_meta: None,
             last_beacon_sent: -10.0,
+            probe_targets: Vec::new(),
+            last_probe_sent: -10.0,
             lan_rooms: Vec::new(),
             recv_buf: vec![0u8; 2048],
         })
@@ -248,6 +257,14 @@ impl UdpNetPeer {
 
     pub fn lan_rooms(&self) -> &[RoomAnnouncement] {
         &self.lan_rooms
+    }
+
+    /// Sets unicast UDP discovery probe targets (e.g., Tailscale Tailnet peer
+    /// `ip:game_port` endpoints) that a browser periodically probes with
+    /// `Channel::LanProbe` so hosts behind L3 VPN tunnels appear alongside LAN rooms.
+    pub fn set_probe_targets(&mut self, targets: Vec<SocketAddr>) {
+        self.probe_targets = targets;
+        self.last_probe_sent = -10.0;
     }
 
     pub fn connected_peers(&self) -> Vec<PeerId> {
@@ -427,6 +444,27 @@ impl UdpNetPeer {
             let _ = self.socket.send_to(&frame, loop_addr);
         }
 
+        // 2b. Browser unicast discovery probes (e.g. Tailscale peers where broadcast is unavailable).
+        if self.role == NetRole::Offline
+            && !self.probe_targets.is_empty()
+            && now - self.last_probe_sent >= LAN_BEACON_INTERVAL
+        {
+            self.last_probe_sent = now;
+            let probe = PacketFrame {
+                channel: Channel::LanProbe,
+                session_id: 0,
+                ignore_session: true,
+                seq: 0,
+                chunk_idx: 0,
+                chunk_total: 1,
+                payload: Vec::new(),
+            }
+            .encode();
+            for &target in &self.probe_targets {
+                let _ = self.socket.send_to(&probe, target);
+            }
+        }
+
         // 3. Drain discovery socket (if browsing LAN).
         if let Some(ref ds) = self.discovery_socket {
             let mut dbuf = [0u8; 512];
@@ -435,16 +473,11 @@ impl UdpNetPeer {
                     && frame.channel == Channel::LanBeacon
                     && let Some(ann) = RoomAnnouncement::decode_beacon(sender, &frame.payload, now)
                 {
-                    let key = ann.connect_addr();
-                    if let Some(existing) =
-                        self.lan_rooms.iter_mut().find(|r| r.connect_addr() == key)
-                    {
-                        *existing = ann;
-                    } else {
-                        self.lan_rooms.push(ann);
-                    }
+                    Self::record_room_announcement(&mut self.lan_rooms, ann);
                 }
             }
+        }
+        if self.role == NetRole::Offline {
             self.lan_rooms.retain(|r| now - r.last_seen <= LAN_ROOM_TTL);
         }
 
@@ -768,7 +801,50 @@ impl UdpNetPeer {
                     peer.assemblies.retain(|_, a| now - a.created_at < 10.0);
                 }
             }
-            Channel::LanBeacon | Channel::LanProbe => {}
+            Channel::LanProbe => {
+                // Direct unicast discovery probe (e.g. from a Tailscale peer browser).
+                if self.role == NetRole::Host
+                    && let Some((ref name, ref mode, count, in_game)) = self.beacon_meta
+                {
+                    let ann = RoomAnnouncement {
+                        host_addr: self.local_addr,
+                        game_port: self.local_addr.port(),
+                        room_name: name.clone(),
+                        mode_tag: mode.clone(),
+                        player_count: count,
+                        max_players: MAX_LOCAL_PLAYERS as u8,
+                        in_game,
+                        last_seen: now,
+                    };
+                    let reply = PacketFrame {
+                        channel: Channel::LanBeacon,
+                        session_id: self.session_id,
+                        ignore_session: true,
+                        seq: 0,
+                        chunk_idx: 0,
+                        chunk_total: 1,
+                        payload: ann.encode_beacon(),
+                    }
+                    .encode();
+                    let _ = self.socket.send_to(&reply, sender);
+                }
+            }
+            Channel::LanBeacon => {
+                if self.role == NetRole::Offline
+                    && let Some(ann) = RoomAnnouncement::decode_beacon(sender, &frame.payload, now)
+                {
+                    Self::record_room_announcement(&mut self.lan_rooms, ann);
+                }
+            }
+        }
+    }
+
+    fn record_room_announcement(rooms: &mut Vec<RoomAnnouncement>, ann: RoomAnnouncement) {
+        let key = ann.connect_addr();
+        if let Some(existing) = rooms.iter_mut().find(|r| r.connect_addr() == key) {
+            *existing = ann;
+        } else {
+            rooms.push(ann);
         }
     }
 }

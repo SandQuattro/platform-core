@@ -1,3 +1,4 @@
+use std::net::{Ipv4Addr, SocketAddr};
 use std::thread;
 use std::time::Duration;
 
@@ -205,4 +206,120 @@ fn input_history_and_reconciliation_work() {
     );
     assert_eq!(pos3, Vec2::new(100.0, 50.0));
     assert_eq!(off3, Vec2::ZERO);
+}
+
+#[test]
+fn tailscale_status_json_room_code_and_resolve_work() {
+    let sample = r#"{
+        "BackendState": "Running",
+        "Self": {
+            "HostName": "macbook-pro",
+            "DNSName": "macbook-pro.tail1234.ts.net.",
+            "TailscaleIPs": ["100.88.12.34", "fd7a:115c:a1e0::1"],
+            "Relay": "fra"
+        },
+        "Peer": {
+            "node-a": {
+                "HostName": "friend-pc",
+                "DNSName": "friend-pc.tail1234.ts.net.",
+                "TailscaleIPs": ["100.99.45.67"],
+                "Online": true,
+                "Active": true,
+                "Relay": "ams"
+            },
+            "node-b": {
+                "HostName": "offline-box",
+                "DNSName": "offline-box.tail1234.ts.net.",
+                "TailscaleIPs": ["100.100.1.2"],
+                "Online": false,
+                "Active": false,
+                "Relay": ""
+            }
+        }
+    }"#;
+    let info = TailscaleInfo::parse_status_json(sample).expect("parse status json");
+    assert!(info.running);
+    assert_eq!(info.self_ip, Some(Ipv4Addr::new(100, 88, 12, 34)));
+    assert_eq!(info.self_dns, "macbook-pro.tail1234.ts.net");
+    assert_eq!(info.online_peer_count(), 1);
+
+    let probes = info.online_probe_addrs(DEFAULT_GAME_PORT);
+    assert_eq!(probes.len(), 2);
+    assert!(probes.contains(&SocketAddr::from(([100, 99, 45, 67], DEFAULT_GAME_PORT))));
+    assert!(probes.contains(&SocketAddr::from(([100, 88, 12, 34], DEFAULT_GAME_PORT))));
+
+    assert!(is_tailscale_ipv4(Ipv4Addr::new(100, 64, 0, 1)));
+    assert!(is_tailscale_ipv4(Ipv4Addr::new(100, 127, 255, 254)));
+    assert!(!is_tailscale_ipv4(Ipv4Addr::new(192, 168, 1, 10)));
+    assert!(!is_tailscale_ipv4(Ipv4Addr::new(100, 128, 0, 1)));
+
+    // Room code round-trip for default port (8 chars XXXX-XXXX) and custom port (12 chars).
+    let ip = Ipv4Addr::new(100, 88, 12, 34);
+    let short_code = encode_room_code(ip, DEFAULT_GAME_PORT, DEFAULT_GAME_PORT);
+    assert_eq!(short_code.len(), 9);
+    assert_eq!(
+        decode_room_code(&short_code.to_lowercase(), DEFAULT_GAME_PORT),
+        Some(SocketAddr::from((ip, DEFAULT_GAME_PORT)))
+    );
+    let custom_code = encode_room_code(ip, 9999, DEFAULT_GAME_PORT);
+    assert_eq!(custom_code.len(), 14);
+    assert_eq!(
+        decode_room_code(&custom_code, DEFAULT_GAME_PORT),
+        Some(SocketAddr::from((ip, 9999)))
+    );
+
+    // Mutating a character must trip the CRC-8 checksum.
+    let mut bad: Vec<u8> = short_code.bytes().collect();
+    bad[0] = if bad[0] == b'0' { b'1' } else { b'0' };
+    let bad_str = String::from_utf8(bad).unwrap();
+    assert_eq!(decode_room_code(&bad_str, DEFAULT_GAME_PORT), None);
+    assert!(resolve_connect_addr(&bad_str, DEFAULT_GAME_PORT).is_err());
+
+    // Resolver accepts room codes, bare IPs, IP:port, and localhost DNS.
+    assert_eq!(
+        resolve_connect_addr(&short_code, DEFAULT_GAME_PORT).unwrap(),
+        SocketAddr::from((ip, DEFAULT_GAME_PORT))
+    );
+    assert_eq!(
+        resolve_connect_addr("100.99.45.67", DEFAULT_GAME_PORT).unwrap(),
+        SocketAddr::from(([100, 99, 45, 67], DEFAULT_GAME_PORT))
+    );
+    assert_eq!(
+        resolve_connect_addr("localhost:7788", DEFAULT_GAME_PORT).unwrap(),
+        SocketAddr::from(([127, 0, 0, 1], 7788))
+    );
+}
+
+#[test]
+fn unicast_lan_probe_discovers_host_over_non_broadcast_transport() {
+    let mut host = UdpNetPeer::host(0, "TAILSCALE ROOM", "HOST").unwrap();
+    let host_port = host.local_addr().port();
+    host.update_lan_beacon("TAILSCALE ROOM", "CAMPAIGN", 2, false);
+
+    // Browser binds an unrelated discovery port so LAN broadcast cannot reach it;
+    // discovery MUST happen solely via unicast `Channel::LanProbe` -> `Channel::LanBeacon`.
+    let mut browser = UdpNetPeer::lan_browser(0).unwrap();
+    browser.set_probe_targets(vec![SocketAddr::from(([127, 0, 0, 1], host_port))]);
+
+    let mut now = 0.0;
+    let mut found = false;
+    for _ in 0..20 {
+        now += 0.1;
+        let _ = browser.poll(now);
+        let _ = host.poll(now);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let _ = browser.poll(now);
+        if browser
+            .lan_rooms()
+            .iter()
+            .any(|r| r.room_name == "TAILSCALE ROOM" && r.game_port == host_port)
+        {
+            found = true;
+            break;
+        }
+    }
+    assert!(
+        found,
+        "Unicast LanProbe should discover Host over non-broadcast transport"
+    );
 }
