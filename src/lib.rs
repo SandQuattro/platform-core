@@ -14,6 +14,7 @@ pub mod grade;
 pub mod health_bar;
 pub mod heat_haze;
 pub mod hot_reload;
+pub mod input;
 pub mod interact;
 pub mod json;
 pub mod ldtk;
