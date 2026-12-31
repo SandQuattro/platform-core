@@ -156,3 +156,53 @@ fn lobby_state_and_chat_log_work() {
     chat.tick(4.0);
     assert!(chat.entries.is_empty());
 }
+
+#[test]
+fn input_history_and_reconciliation_work() {
+    let mut hist: InputHistory<f32> = InputHistory::new(16);
+    let s1 = hist.push(0.016, 1.0);
+    let s2 = hist.push(0.016, 1.0);
+    let s3 = hist.push(0.016, -1.0);
+    assert_eq!((s1, s2, s3), (1, 2, 3));
+    assert_eq!(hist.len(), 3);
+
+    hist.ack(2);
+    assert_eq!(hist.len(), 1);
+    assert_eq!(hist.unacked()[0].seq, 3);
+    assert_eq!(hist.unacked()[0].input, -1.0);
+
+    // Small error within deadzone: no new offset.
+    let (pos, off) = reconcile_position(
+        Vec2::new(100.0, 50.0),
+        Vec2::new(100.5, 50.0),
+        Vec2::ZERO,
+        1.5,
+        48.0,
+    );
+    assert_eq!(pos, Vec2::new(100.5, 50.0));
+    assert_eq!(off, Vec2::ZERO);
+
+    // Medium error: smooth offset absorbs the delta without jumping.
+    let (pos2, off2) = reconcile_position(
+        Vec2::new(110.0, 50.0),
+        Vec2::new(100.0, 50.0),
+        Vec2::ZERO,
+        1.5,
+        48.0,
+    );
+    assert_eq!(pos2, Vec2::new(100.0, 50.0));
+    assert_eq!(off2, Vec2::new(10.0, 0.0));
+    let decayed = decay_visual_offset(off2, 0.05, 18.0);
+    assert!(decayed.x > 0.0 && decayed.x < off2.x);
+
+    // Large error (teleport/respawn): hard snap with zero residual offset.
+    let (pos3, off3) = reconcile_position(
+        Vec2::new(200.0, 50.0),
+        Vec2::new(100.0, 50.0),
+        Vec2::new(5.0, 0.0),
+        1.5,
+        48.0,
+    );
+    assert_eq!(pos3, Vec2::new(100.0, 50.0));
+    assert_eq!(off3, Vec2::ZERO);
+}

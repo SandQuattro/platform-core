@@ -13,6 +13,7 @@
 
 pub mod interp;
 pub mod lobby;
+pub mod predict;
 pub mod transport;
 pub mod wire;
 
@@ -23,6 +24,7 @@ pub use interp::{InterpBuffer, NetLerp, PingTracker};
 pub use lobby::{
     NetChatEntry, NetChatLog, NetLobbySlot, NetLobbyState, NetRole, PeerId, RoomAnnouncement,
 };
+pub use predict::{InputHistory, InputRecord, decay_visual_offset, reconcile_position};
 pub use transport::{DEFAULT_DISCOVERY_PORT, DEFAULT_GAME_PORT, NetEvent, UdpNetPeer};
 pub use wire::{
     Channel, MAX_CHUNK_PAYLOAD, PacketFrame, WireReader, WireWriter, rle_decode, rle_encode,
