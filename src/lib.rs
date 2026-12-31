@@ -22,6 +22,7 @@ pub mod particles;
 pub mod pathing;
 pub mod physics;
 pub mod rain;
+#[cfg(feature = "remote_assets")]
 pub mod remote_assets;
 pub mod rope;
 pub mod saves;

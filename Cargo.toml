@@ -1,14 +1,18 @@
 [package]
 name = "platformer-core"
-version = "0.22.0"
+version = "0.23.0"
 edition = "2024"
+
+[features]
+default = ["remote_assets"]
+remote_assets = ["dep:flate2", "dep:sha2", "dep:tar", "dep:ureq"]
 
 [dependencies]
 bevy = { version = "=0.20.1", default-features = false, features = ["2d", "bevy_audio", "wav"] }
-flate2 = "1"
-sha2 = "0.10"
-tar = "0.4"
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+flate2 = { version = "1", optional = true }
+sha2 = { version = "0.10", optional = true }
+tar = { version = "0.4", optional = true }
+ureq = { version = "3", default-features = false, features = ["rustls"], optional = true }
 
 [profile.dev]
 debug = 0
