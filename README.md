@@ -1,5 +1,9 @@
 # platformer-core
 
+<p align="center">
+  <img src="assets/platform-core.jpg" alt="platformer-core — Rust + Bevy 2D platformer engine library" width="500">
+</p>
+
 A reusable **Bevy `0.20.1`** library for 2D platformers. It contains only game-agnostic building blocks—physics, maps, destruction, ropes, pathfinding, input, local co-op, online multiplayer, post-processing shaders, audio, cutscenes, remote asset streaming, and saves—with no game-specific assets, rules, or content.
 
 - **Repository:** <https://github.com/SandQuattro/platform-core>
