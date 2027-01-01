@@ -5,9 +5,11 @@
 //! `Interact` -> `Cutscene` -> `Physics` -> `Camera`), then attach any
 //! optional render or lifecycle plugins you need:
 //! - [`window::WindowControlsPlugin`] — borderless fullscreen toggle and startup maximize.
+//! - [`layers::LayersPlugin`] — 4-camera `Backdrop`/`World`/`Front`/`Overlay` depth sorting.
 //! - `remote_assets::AssetBootstrapPlugin` *(feature `remote_assets`)* — HTTPS pack sync UI.
 //! - [`air::AirPlugin`] — ambient wrapping motes and foliage drifters.
 //! - [`sway::SwayRenderPlugin`] — GPU bend/turn shader for [`sway::SwayMaterial`].
+//! - [`force_field::ForceFieldRenderPlugin`] — animated fresnel force-field shader for [`force_field::ForceFieldMaterial`].
 //! - [`distortion::DistortionRenderPlugin`] — radial space-warp shockwaves.
 //! - [`heat_haze::HeatHazeRenderPlugin`] — shimmering heat-haze emitters.
 //! - [`grade::GradeRenderPlugin`] — 3D-LUT color grading and lighting tint.
@@ -21,21 +23,26 @@ pub mod assets;
 pub mod bridge;
 pub mod camera;
 pub mod capture;
+pub mod chains;
 pub mod coop;
 pub mod curve;
 pub mod cutscene;
 pub mod destruct;
 pub mod distortion;
+pub mod force_field;
 pub mod glow;
 pub mod grade;
 pub mod health_bar;
+pub mod hearing;
 pub mod heat_haze;
 pub mod hot_reload;
 pub mod input;
 pub mod interact;
 pub mod json;
+pub mod layers;
 pub mod ldtk;
 pub mod net;
+pub mod parallax;
 pub mod particles;
 pub mod pathing;
 pub mod physics;

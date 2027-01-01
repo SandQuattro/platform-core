@@ -12,10 +12,12 @@ This guide documents every module, plugin, resource, and component in `platforme
    - [`physics`](#physics)
    - [`destruct`](#destruct)
    - [`pathing`](#pathing)
+   - [`hearing`](#hearing)
 3. [Gameplay Mechanics & Narrative](#gameplay-mechanics--narrative)
    - [`interact`](#interact)
    - [`rope`](#rope)
    - [`bridge`](#bridge)
+   - [`chains`](#chains)
    - [`cutscene`](#cutscene)
    - [`curve`](#curve)
 4. [Input, Local Co-op & Online Multiplayer](#input-local-co-op--online-multiplayer)
@@ -24,6 +26,9 @@ This guide documents every module, plugin, resource, and component in `platforme
    - [`net`](#net)
 5. [Camera, VFX, Shaders & UI](#camera-vfx-shaders--ui)
    - [`camera`](#camera)
+   - [`layers`](#layers)
+   - [`parallax`](#parallax)
+   - [`force_field`](#force_field)
    - [`sway`](#sway)
    - [`particles`](#particles)
    - [`air`](#air)
@@ -174,6 +179,16 @@ fn steer_enemy(map: &TileMap, agent: &mut PathAgent, place: &Place, target: (i32
 }
 ```
 
+### `hearing`
+
+Stealth and suspicious AI sound-reaction state machine (`Doubts` / `Doubt`) for enemies reacting to gunshots, explosions, or footsteps.
+
+- **Key types & helpers:**
+  - `Doubt`: queued action (`Wait(f32)`, `Ask`, `Face(f32)`, `Look`, `Go(Cell)`).
+  - `Doubts`: constructors (`pausing`, `of_enemy`, `of_hunter`, `turning`, `watching`, `in_hiding`) plus `follow`, `step(dt)`, `arrive`, `think`, `turns`, `goes`, `is_over`.
+  - `side_of(sound_x, x)`, `is_behind(sound, feet, facing)`, `turns_round(&mut thoughts, roll)`, `looks_for(seed)`.
+- **Usage:** Store `Doubts` on suspicious enemies, call `doubts.step(dt)` each tick to drive question-mark bubbles, facing flips, sight checks, and `PathAgent` movement toward `Doubt::Go(cell)`, and call `doubts.arrive()` once the unit reaches the cell.
+
 ---
 
 ## Gameplay Mechanics & Narrative
@@ -208,6 +223,15 @@ Rope-supported wooden/suspension bridges built on top of `Rope` and `TileMap`.
 
 - **Key types:** `Bridge`, `Deck`, `DEFAULT_SPAN`, `DEFAULT_OVERHANG`.
 - **Usage:** Attach `Bridge` to the same entity as a `Rope` whose deck points start pinned, and call `bridge.update(&mut rope, &mut tilemap, keep_fn)` whenever ropes or posts are cut. Unsupported spans automatically lose their pins and solid floor cells and collapse under rope physics.
+
+### `chains`
+
+Vertical hanging chains with damped bounce physics and cascading top-to-bottom link collapse.
+
+- **Key types & helpers:**
+  - `Bouncy`: damped spring vertical bounce + step-on strain counter (`trigger() -> Option<u32>`, `lift(dt) -> f32`, `steps()`).
+  - `ChainLink`, `ChainLinkState`, `pick_weak_link(len, seed)`, `chain_link_y(base_y, lift, index, count)`, `step_chain_collapse(&mut links, dt, delay)`.
+- **Usage:** Track hanging links in `Vec<ChainLinkState>`, call `bouncy.trigger()` when a body steps on the hanging platform, apply `chain_link_y` using `bouncy.lift(dt)`, and despawn entities returned by `step_chain_collapse` when links snap.
 
 ### `cutscene`
 
@@ -314,6 +338,29 @@ for event in host.poll(now_secs) {
 
 - **Key types:** `CameraRig` (resource), `CameraMode` (follow vs room-snap), `CameraTarget` (component on tracked entity), `CameraShake` (resource: `add(amount)`, `step(dt)`), `RoomTransition`, `resolve_viewport_size`, `find_room_for_point`.
 - **Usage:** Attach `CameraTarget` to the player (or a virtual focus entity for co-op), configure `ResMut<CameraRig>`, and trigger screen shake via `shake.add(0.6)`. `PlatformerCorePlugin` runs `update_platformer_camera` in `CoreSystemSet::Camera`.
+
+### `layers`
+
+Multi-camera 2D render-layer sorting splitting `Sprite`, `Mesh2d`, and `Text2d` entities across `Backdrop`, `World`, `Front`, and `Overlay` cameras by Z depth.
+
+- **Plugin:** `LayersPlugin::new(LayerDepths { world, front, overlay })`.
+- **Key types & helpers:** `Layer` (`at`, `mask`, `camera`), `LayerDepths`, `WorldCamera`, `OverlayCamera`, `OffStage`, `spawn_layer_cameras(commands, front, projection, target)`.
+- **Usage:** Add `LayersPlugin::new(depths)`, spawn the `Backdrop`/`World`/`Overlay` child cameras with `spawn_layer_cameras`, and attach world color-grading to `WorldCamera` so HUD/overlays on `OverlayCamera` remain crisp.
+
+### `parallax`
+
+Camera-following 2D parallax layers with wind drift, piecewise depth interpolation, and deterministic scatter RNG.
+
+- **Key types & helpers:** `ParallaxCamera`, `ParallaxXOffset`, `ParallaxLayer` (`sprite_position(camera, offset_x)`), `update_parallax_layers`, `interpolate_depth(anchors, depth)`, `Lcg`, `hash_unit`.
+- **Usage:** Tag your primary camera with `ParallaxCamera`, init `ParallaxXOffset`, attach `ParallaxLayer` to backdrop sprites, and schedule `update_parallax_layers` after camera movement.
+
+### `force_field`
+
+Embedded WGSL animated fresnel energy force-field shader (`force_field.wgsl`) with bump distortion, pattern scrolling, opacity fade, and hit-flash tint.
+
+- **Plugin:** `ForceFieldRenderPlugin`.
+- **Key types & helpers:** `ForceFieldMaterial` (`new`, `set_look(age, tiling, opacity, hit_flash)`), `raw_repeating_image`, `decode_uv2_mesh`.
+- **Usage:** Add `ForceFieldRenderPlugin`, build a `ForceFieldMaterial` from repeating pattern/bump/mask/fresnel textures, and call `material.set_look(...)` each frame.
 
 ### `sway`
 
