@@ -849,6 +849,9 @@ impl UdpNetPeer {
                             session_id: frame.session_id,
                             created_at: now,
                         });
+                    if total != asm.total || idx >= asm.total {
+                        return;
+                    }
                     if asm.parts[idx].is_none() {
                         asm.parts[idx] = Some(frame.payload);
                         asm.received += 1;
