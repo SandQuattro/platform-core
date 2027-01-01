@@ -22,7 +22,7 @@ Games pin an explicit release tag so upstream updates are opt-in:
 ```toml
 [dependencies]
 bevy = { version = "=0.20.1", default-features = false, features = ["2d", "bevy_audio", "wav"] }
-platformer-core = { git = "https://github.com/SandQuattro/platform-core", tag = "v0.30.0" }
+platformer-core = { git = "https://github.com/SandQuattro/platform-core", tag = "v0.31.0" }
 ```
 
 To test local changes in a game before cutting a new tag, add a temporary patch (do not commit it):
@@ -42,7 +42,7 @@ platformer-core = { path = "../platformer-core" }
 To disable optional features (for a minimal offline build):
 
 ```toml
-platformer-core = { git = "https://github.com/SandQuattro/platform-core", tag = "v0.30.0", default-features = false }
+platformer-core = { git = "https://github.com/SandQuattro/platform-core", tag = "v0.31.0", default-features = false }
 ```
 
 ### 3. Wire plugins into Bevy
@@ -110,6 +110,7 @@ For full API breakdowns, setup steps, and code examples for every module, see **
 | [`physics`](docs/COMPONENTS.md#physics) | `PlatformerBody`, `PhysicsConfig`, `Motion` | Deterministic 60 Hz swept AABB tile physics with frame interpolation, ledge grab/climb, ladders, moving/one-way decks, crouch, and roll. |
 | [`destruct`](docs/COMPONENTS.md#destruct) | `Blast`, `Pictures`, `Steel`, `Torn` | Destructible 2D pixel-and-tile worlds: blast holes in both `TileMap` and RGBA layers, steel masks, detached island collapse, pixel chips, and RLE save/load. |
 | [`fire`](docs/COMPONENTS.md#fire) | `FireGrid`, `BlockFire`, `FireConfig`, `radial_ray_blocks` | Tile-based block fire propagation, burn timers, neighbor spread, and cardinal/radial ignition rays. |
+| [`collapse`](docs/COMPONENTS.md#collapse) | `BrokenBlock`, `CollapseFollows`, `step_shaking_timers`, `drain_ready_broken` | Delayed tile-collapse propagation queues and shaking loose-block timers. |
 | [`pathing`](docs/COMPONENTS.md#pathing) | `find_path`, `PathAgent`, `PathGrid` | 2D platformer grid A* pathfinding and waypoint steering (walking, jumping, ledge drops, ladders, wall climbing, ceiling crawling). |
 | [`hearing`](docs/COMPONENTS.md#hearing) | `Doubts`, `Doubt`, `is_behind`, `side_of` | Stealth/suspicious AI sound-reaction queue (pause, question bubble, turn toward sound, sight scan, investigate grid cell). |
 
@@ -122,6 +123,8 @@ For full API breakdowns, setup steps, and code examples for every module, see **
 | [`bridge`](docs/COMPONENTS.md#bridge) | `Bridge`, `Deck` | Rope-supported bridges stamping solid decks onto `TileMap` that collapse unsupported spans when ropes or posts break. |
 | [`chains`](docs/COMPONENTS.md#chains) | `Bouncy`, `ChainLink`, `ChainLinkState`, `step_chain_collapse` | Vertical hanging chains with damped step-on bounce physics, weak-link selection, and cascading top-to-bottom collapse. |
 | [`zipline`](docs/COMPONENTS.md#zipline) | `ZiplineCable`, `ZiplineRider`, `ZiplineDetach`, `cable_y_at` | Zipline cable catch, gravity sliding, hand-over-hand climbing, dynamic sag/bending, and detach velocity impulses. |
+| [`combat`](docs/COMPONENTS.md#combat) | `Shell`, `first_shell_hit`, `point_to_segment_dist`, `BeamState`, `LaserPhase` | Rounded-box/circle colliders, swept hit sampling, stepped raycasts, and telegraphed `Charging -> Firing -> Dissipating` beams. |
+| [`hazards`](docs/COMPONENTS.md#hazards) | `step_mine_fuse`, `is_feet_over_mine`, `find_mine_candidates`, `advance_roll_frame` | Proximity land-mine fuse/placement state machine, distance-driven rolling boulder frame stepping, and vertical bounce math. |
 | [`cutscene`](docs/COMPONENTS.md#cutscene) | `CutsceneLibrary`, `CutsceneDirector`, `PlayCutsceneEvent` | Data-driven letterboxed `.cutscene.json` playback with image layers, vector polygons, frame films, dialogue, fades, and SFX cues. |
 | [`curve`](docs/COMPONENTS.md#curve) | `Keyframe`, `Easing`, `sample_eased_curve` | Linear and eased keyframe curve evaluation (`Linear`, `EaseIn`, `EaseOut`, `EaseInOut`, `Step`). |
 

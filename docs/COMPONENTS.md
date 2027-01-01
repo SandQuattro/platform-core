@@ -13,6 +13,7 @@ This guide documents every module, plugin, resource, and component in `platforme
    - [`physics`](#physics)
    - [`destruct`](#destruct)
    - [`fire`](#fire)
+   - [`collapse`](#collapse)
    - [`pathing`](#pathing)
    - [`hearing`](#hearing)
 3. [Gameplay Mechanics & Narrative](#gameplay-mechanics--narrative)
@@ -21,6 +22,8 @@ This guide documents every module, plugin, resource, and component in `platforme
    - [`bridge`](#bridge)
    - [`chains`](#chains)
    - [`zipline`](#zipline)
+   - [`combat`](#combat)
+   - [`hazards`](#hazards)
    - [`cutscene`](#cutscene)
    - [`curve`](#curve)
 4. [Input, Local Co-op & Online Multiplayer](#input-local-co-op--online-multiplayer)
@@ -171,6 +174,13 @@ Tile-based block fire propagation, burn timers, and cardinal/radial ignition ray
 - **Key types & helpers:** `FireGrid`, `BlockFire` (`tick(dt, &cfg)`, `bursts_past(burn_point)`), `FireConfig`, `FireTick`, `FireCell`, `ray_first_block`, `cardinal_blocks_beside`, `radial_ray_blocks`.
 - **Usage:** Store `FireGrid` alongside your terrain grid, call `light_initial` / `apply_burn` / `apply_force_burn` when blocks ignite, and advance each active cell with `BlockFire::tick` to emit ground blazes, flame puffs, and neighbor spread.
 
+### `collapse`
+
+Delayed tile-collapse propagation queues and shaking loose-block timers.
+
+- **Key types & helpers:** `BrokenBlock`, `CollapseFollows`, `step_shaking_timers(&mut shaking, dt)`, `drain_ready_broken(&mut broken, dt)`.
+- **Usage:** Queue newly destroyed cells into `Vec<BrokenBlock>`, drain ready entries with `drain_ready_broken`, and tick shaking slabs/roofs with `step_shaking_timers` before spawning falling block entities.
+
 ### `pathing`
 
 2D platformer grid A* pathfinding and real-time steering (`PathAgent`) for AI units.
@@ -257,6 +267,20 @@ Zipline cable physics: catching a cable from above, sliding under gravity, hand-
 
 - **Key types & helpers:** `ZiplineCable` (`between`, `way`, `length`, `is_level`, `part`, `catches`, `bend_points`), `ZiplineRider` (`attach`, `is_back`, `climbs`, `height`, `step`, `detach_impulse`), `ZiplineDetach`, `cable_y_at`.
 - **Usage:** Check `cable.catches(feet, vel, dt)` while airborne to construct a `ZiplineRider`, advance it every frame with `rider.step(move_x, fire_held, feet.y, dt)`, and apply `rider.detach_impulse(...)` on jump or cable end.
+
+### `combat`
+
+2D combat primitives: rounded-box / circle `Shell` colliders, swept projectile sampling, segment distance, stepped raycasting, and multi-phase telegraphed laser beams.
+
+- **Key types & helpers:** `Shell` (`circle`, `rounded_box`, `touches`), `swept_samples`, `first_shell_hit`, `point_to_segment_dist`, `raycast_stepped`, `LaserPhase`, `BeamConfig`, `BeamState` (`new`, `step`, `visual_width`, `flicker`, `end_point`, `aim_at`), `BeamTick`.
+- **Usage:** Use `first_shell_hit` to sweep fast shots against entity/doodad `Shell`s without tunneling, and drive boss or hazard laser beams with `BeamState::step` + `point_to_segment_dist`.
+
+### `hazards`
+
+Reusable 2D platformer trap and hazard helpers for proximity land mines and rolling hazards.
+
+- **Key types & helpers:** `MineOutcome`, `step_mine_fuse`, `is_feet_over_mine`, `find_mine_candidates`, `advance_roll_frame`, `apply_vertical_bounce`.
+- **Usage:** Drive buried land mines with `step_mine_fuse` and `is_feet_over_mine`, place minefields with `find_mine_candidates`, and animate/bounce rolling boulders with `advance_roll_frame` and `apply_vertical_bounce`.
 
 ### `cutscene`
 
