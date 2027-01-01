@@ -417,14 +417,15 @@ pub fn copy_to_clipboard(text: &str) -> bool {
         else {
             continue;
         };
-        if let Some(mut stdin) = child.stdin.take()
-            && stdin.write_all(text.as_bytes()).is_ok()
-        {
-            let _ = stdin;
-            if child.wait().is_ok_and(|s| s.success()) {
-                return true;
-            }
+        let wrote = match child.stdin.take() {
+            Some(mut stdin) => stdin.write_all(text.as_bytes()).is_ok(),
+            None => false,
+        };
+        if wrote && child.wait().is_ok_and(|s| s.success()) {
+            return true;
         }
+        let _ = child.kill();
+        let _ = child.wait();
     }
     false
 }
