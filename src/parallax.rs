@@ -5,6 +5,7 @@
 //! the invariant `P * (1 - factor) + camera * factor + center + (offset_x / factor.x, 0)`,
 //! matching classic Unity `ParallaxFollow` controllers.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bevy::prelude::*;
@@ -94,12 +95,19 @@ impl Lcg {
     /// Seeds a fresh sequence from wall-clock nanoseconds (falling back to a
     /// fixed non-zero seed if the clock is unavailable).
     pub fn from_clock() -> Self {
-        Self(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0x4252_4F46_4F52_4345),
-        )
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self((js_sys::Date::now() * 1_000_000.0) as u64 ^ 0x4252_4F46_4F52_4345)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0x4252_4F46_4F52_4345),
+            )
+        }
     }
 
     /// Advances the generator and returns a float in `[0.0, 1.0)`.
