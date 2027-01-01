@@ -361,7 +361,7 @@ impl LocalInputSlots {
 
     /// Assigns split-keyboard `scheme` (e.g. `1` for P2 WASD) to the first open
     /// slot, converting slot 0 from [`InputDevice::KeyboardAndAnyGamepad`] to
-    /// [`InputDevice::Keyboard(0)`] so P1 and P2 keyboards do not overlap.
+    /// `InputDevice::Keyboard(0)` so P1 and P2 keyboards do not overlap.
     pub fn join_keyboard(&mut self, scheme: u8) -> Option<usize> {
         if let Some(existing) = self.slot_for_keyboard(scheme) {
             return Some(existing);
@@ -375,7 +375,7 @@ impl LocalInputSlots {
     }
 
     /// Assigns `pad` to the first open slot (converting slot 0 from
-    /// [`InputDevice::KeyboardAndAnyGamepad`] to [`InputDevice::Keyboard(0)`] once
+    /// [`InputDevice::KeyboardAndAnyGamepad`] to `InputDevice::Keyboard(0)` once
     /// a second player joins on a gamepad). Returns the assigned slot index.
     pub fn join_gamepad(&mut self, pad: Entity) -> Option<usize> {
         if let Some(existing) = self.slot_for_gamepad(pad) {

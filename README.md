@@ -1,48 +1,166 @@
 # platformer-core
 
-A Bevy `0.20.1` library for 2D platformers. It holds only what does not depend on a particular game: no game assets, formats or rules.
+A reusable **Bevy `0.20.1`** library for 2D platformers. It contains only game-agnostic building blocks—physics, maps, destruction, ropes, pathfinding, input, local co-op, online multiplayer, post-processing shaders, audio, cutscenes, remote asset streaming, and saves—with no game-specific assets, rules, or content.
 
-- LDtk and Tiled map loaders, PNG tilesets, sprite sheets, RGBA pixel canvases and bitmap fonts;
-- deterministic 60 Hz tile physics with frame-rate interpolation (`Motion`), tile/AABB raycasting, ledge grab and climb-up, ladders, one-way and moving decks, climbable stopped elevator decks (`ElevatorDeck`), crouch, and roll by key or at the end of a long fall;
-- destructible 2D pixel-and-tile worlds (`destruct`): uneven holes punched in both the `TileMap` and RGBA scene layers, indestructible steel masks, detached island collapse, bouncing pixel chips and RLE save/load;
-- debris, torn parts, hanging-tip detection and drops of a liquid that bounce, splash, wet the tiles and drip from wet ceilings;
-- atmospheric air particles (`air`): camera-wrapping dust/pollen motes and tumbling drifters shed from swaying foliage;
-- leaves and grass that sway in the wind, when a body goes through them and after a shock, plus an optional GPU bend/turn shader (`SwayMaterial`, `SwayRenderPlugin`) with static occlusion masks;
-- ropes and rope-supported bridges (`bridge::Bridge`) that hang from their pins, swing, can be cut by segments, break unsupported spans and carry a body that climbs, swings itself and slides down a slope;
-- smooth-follow and room-snap cameras;
-- headless offscreen frame capture with scripted key playback (`capture`);
-- pickups, switches, locked doors, elevators, teleporters and triggers;
-- data-driven cutscenes of pictures, polygons, films, dialogue and sound;
-- sounds of the level that get quieter with the distance: a clip sounds once at a time or hums on at its place, background music fade/track switching (`MusicFade`, `replace_music_track`, `set_music_volume`), and a film silences them. A pause of the game time holds them;
-- portable asset directory discovery and on-demand HTTPS pack downloader (`remote_assets`): lets a lightweight binary download SHA-256-verified `.tar.gz` asset packs from the player's own private S3 / Cloudflare R2 / HTTPS server into the user cache, with an embedded Bevy setup & progress UI and offline reuse;
-- a save file of the player: a new one replaces the old one only when it is complete, and a broken one is set aside;
-- multi-slot rebindable input (`input`): swap-on-conflict keyboard maps with JSON serialization, deadzone-filtered gamepad sampling, and 1–4 player local slot routing;
-- layered 2D mesh rain (`rain`): velocity-stretched fading rain streaks with tile-floor/roof collisions;
-- 2D platformer grid A* pathfinding and waypoint steering (`pathing`): walking, jumping, ledge drops, ladders, wall climbing, and ceiling crawling over `TileMap` or any `PathGrid`;
-- 2D post-processing stack with embedded WGSL shaders: radial space-warp shockwaves (`distortion`), shimmering heat haze (`heat_haze`), 3D-LUT color grading (`grade`), and multi-pass sRGB bloom/vignette (`glow`);
-- arcade boss health bar (`health_bar`) with a delayed trailing damage bar and post-death hide timer;
-- window lifecycle controls (`window`): env-driven initial borderless fullscreen, runtime `F11` / `Alt+Enter` / `Cmd+F` toggle, and startup maximization;
-- hot reload of maps, cutscenes and images.
+- **Repository:** <https://github.com/SandQuattro/platform-core>
+- **Rust:** `1.100.0` (Edition `2024`, pinned in `rust-toolchain.toml`)
+- **Bevy:** `=0.20.1` (`2d`, `bevy_audio`, `wav`)
+- **Detailed API & usage guide:** [docs/COMPONENTS.md](docs/COMPONENTS.md)
 
-## Use
+---
 
-Games depend on a version tag, so a change here reaches a game only when the game moves to a new tag:
+## Quick Start
+
+### 1. Add the dependency
+
+Games pin an explicit release tag so upstream updates are opt-in:
 
 ```toml
-platformer-core = { git = "<url of this repository>", tag = "v0.14.0" }
+[dependencies]
+bevy = { version = "=0.20.1", default-features = false, features = ["2d", "bevy_audio", "wav"] }
+platformer-core = { git = "https://github.com/SandQuattro/platform-core", tag = "v0.28.2" }
 ```
 
-To try local changes in a game before a new tag, add this to its `Cargo.toml` and do not commit it:
+To test local changes in a game before cutting a new tag, add a temporary patch (do not commit it):
 
 ```toml
-[patch."<the same url>"]
-platformer-core = { path = "<path to this repository>" }
+[patch."https://github.com/SandQuattro/platform-core"]
+platformer-core = { path = "../platformer-core" }
 ```
 
-## Checks
+### 2. Feature flags
+
+| Feature | Default | Dependencies | Enables |
+| :--- | :---: | :--- | :--- |
+| `remote_assets` | Yes | `ureq`, `flate2`, `tar`, `sha2` | `remote_assets` module (`AssetBootstrapPlugin`, HTTPS pack sync, SHA-256 verification) |
+| `net_tls` | Yes | `rustls`, `rustls-pki-types`, `webpki-roots` | `wss://` TLS support inside `net::ws_bridge` (`WsClientBridge`) |
+
+To disable optional features (for a minimal offline build):
+
+```toml
+platformer-core = { git = "https://github.com/SandQuattro/platform-core", tag = "v0.28.2", default-features = false }
+```
+
+### 3. Wire plugins into Bevy
+
+```rust
+use bevy::prelude::*;
+use platformer_core::{
+    CoreSystemSet, PlatformerCorePlugin,
+    air::AirPlugin,
+    distortion::DistortionRenderPlugin,
+    glow::GlowRenderPlugin,
+    grade::GradeRenderPlugin,
+    heat_haze::HeatHazeRenderPlugin,
+    sway::SwayRenderPlugin,
+    window::WindowControlsPlugin,
+};
+
+fn main() {
+    App::new()
+        .add_plugins(DefaultPlugins)
+        // Core headless-safe systems (physics, camera, ropes, sway, particles, sound, cutscenes, hot reload)
+        .add_plugins(PlatformerCorePlugin)
+        // Optional window and GPU render plugins
+        .add_plugins((
+            WindowControlsPlugin::maximized(),
+            AirPlugin,
+            SwayRenderPlugin,
+            DistortionRenderPlugin,
+            HeatHazeRenderPlugin,
+            GradeRenderPlugin,
+            GlowRenderPlugin,
+        ))
+        // Write player MoveInput in CoreSystemSet::Input so Interact & Physics see it on the same frame
+        .add_systems(Update, my_input_system.in_set(CoreSystemSet::Input))
+        .run();
+}
+```
+
+### Execution order (`CoreSystemSet`)
+
+`PlatformerCorePlugin` chains six system sets on `Update`:
+
+```text
+HotReload ──▶ Input ──▶ Interact ──▶ Cutscene ──▶ Physics ──▶ Camera ──▶ (Distortion + Sound)
+```
+
+- Write gameplay controls (`MoveInput`, `CutsceneInput`) during `CoreSystemSet::Input`.
+- Gameplay interactions, physics, ropes, sway, and particles automatically pause while a `CutsceneDirector` cutscene is active.
+- `PlatformerCorePlugin` runs without render or audio plugins, making it suitable for headless unit/e2e tests.
+
+---
+
+## Components Overview
+
+For full API breakdowns, setup steps, and code examples for every module, see **[docs/COMPONENTS.md](docs/COMPONENTS.md)**.
+
+### World, Maps & Physics
+
+| Module | Plugin / Entry Point | Purpose |
+| :--- | :--- | :--- |
+| [`tilemap`](docs/COMPONENTS.md#tilemap) | `TileMap`, `WorldMap`, `raycast` | Editor-independent Y-up pixel tile grid (`Solid`, `OneWay`, `Ladder`, `Hazard`), visual tile spawning, and tile raycasting. |
+| [`ldtk`](docs/COMPONENTS.md#ldtk) | `load_ldtk`, `LdtkMapping` | LDtk v1.5.3 (`.ldtk`) single-world map loader producing a `WorldMap`. |
+| [`tiled`](docs/COMPONENTS.md#tiled) | `load_tiled`, `TiledMapping` | Tiled JSON (`.tmj` / `.json`) finite orthogonal map loader with embedded or external tilesets. |
+| [`physics`](docs/COMPONENTS.md#physics) | `PlatformerBody`, `PhysicsConfig`, `Motion` | Deterministic 60 Hz swept AABB tile physics with frame interpolation, ledge grab/climb, ladders, moving/one-way decks, crouch, and roll. |
+| [`destruct`](docs/COMPONENTS.md#destruct) | `Blast`, `Pictures`, `Steel`, `Torn` | Destructible 2D pixel-and-tile worlds: blast holes in both `TileMap` and RGBA layers, steel masks, detached island collapse, pixel chips, and RLE save/load. |
+| [`pathing`](docs/COMPONENTS.md#pathing) | `find_path`, `PathAgent`, `PathGrid` | 2D platformer grid A* pathfinding and waypoint steering (walking, jumping, ledge drops, ladders, wall climbing, ceiling crawling). |
+
+### Gameplay Mechanics & Narrative
+
+| Module | Plugin / Entry Point | Purpose |
+| :--- | :--- | :--- |
+| [`interact`](docs/COMPONENTS.md#interact) | `PickupItem`, `Interactable`, `Elevator`, `TriggerVolume` | Map entities: pickups, inventory, switches, locked doors, elevators (`ElevatorDeck`), teleporters, trigger volumes, and scene actions. |
+| [`rope`](docs/COMPONENTS.md#rope) | `Rope`, `RopeClimber` | Verlet rope chains pinned to world anchors that swing, carry climbing bodies, and can be cut segment-by-segment. |
+| [`bridge`](docs/COMPONENTS.md#bridge) | `Bridge`, `Deck` | Rope-supported bridges stamping solid decks onto `TileMap` that collapse unsupported spans when ropes or posts break. |
+| [`cutscene`](docs/COMPONENTS.md#cutscene) | `CutsceneLibrary`, `CutsceneDirector`, `PlayCutsceneEvent` | Data-driven letterboxed `.cutscene.json` playback with image layers, vector polygons, frame films, dialogue, fades, and SFX cues. |
+| [`curve`](docs/COMPONENTS.md#curve) | `Keyframe`, `Easing`, `sample_eased_curve` | Linear and eased keyframe curve evaluation (`Linear`, `EaseIn`, `EaseOut`, `EaseInOut`, `Step`). |
+
+### Input, Local Co-op & Online Multiplayer
+
+| Module | Plugin / Entry Point | Purpose |
+| :--- | :--- | :--- |
+| [`input`](docs/COMPONENTS.md#input) | `KeyMap<N>`, `GamepadSample`, `LocalInputSlots` | Swap-on-conflict rebindable keyboard maps (with JSON persistence), deadzone-filtered gamepad sampling, and 1–4 local player device assignment. |
+| [`coop`](docs/COMPONENTS.md#coop) | `PlayerSlot`, `CoopRoster`, `coop_camera_focus`, `step_offscreen_leash` | 2–4 player local co-op: slot identity, FIFO death-order revival queue, multi-target camera bounds/focus, offscreen catch-up leash, and 4-corner HUD anchors. |
+| [`net`](docs/COMPONENTS.md#net) | `UdpNetPeer`, `InterpBuffer`, `InputHistory`, `TailscaleInfo`, `WsHostBridge`, `UdpRelayServer` | Dependency-light LAN / Direct-IP / Tailscale / WebSocket Funnel / VPS Relay UDP multiplayer with reliable & unreliable channels, MTU chunking, session filtering, client prediction, interpolation, lobby state, and chat log. |
+
+### Camera, VFX, Shaders & UI
+
+| Module | Plugin / Entry Point | Purpose |
+| :--- | :--- | :--- |
+| [`camera`](docs/COMPONENTS.md#camera) | `CameraRig`, `CameraTarget`, `CameraShake` | Smooth-follow and room-snap 2D cameras with room transitions, pixel viewport resolution, and trauma shake. |
+| [`sway`](docs/COMPONENTS.md#sway) | `Sway`, `Wind`, `Shock`, `SwayRenderPlugin` | Spring-damped foliage/rope sway driven by wind, passing bodies, and radial shock fronts, with optional GPU bend shader (`SwayMaterial`). |
+| [`particles`](docs/COMPONENTS.md#particles) | `Debris`, `Liquid`, `LiquidDrop`, `Stain`, `Drip` | Bouncing debris, torn bleeding parts, liquid droplets that splash and stain tiles, and dripping wet ceilings. |
+| [`air`](docs/COMPONENTS.md#air) | `AirPlugin`, `AirConfig`, `AirShedder` | Camera-wrapping ambient dust/pollen motes and tumbling drifters shed from foliage. |
+| [`rain`](docs/COMPONENTS.md#rain) | `RainVeil`, `RainShower`, `sync_rain_showers` | Layered 2D velocity-stretched rain streaks rendered as dynamic meshes that collide with roofs and floors. |
+| [`distortion`](docs/COMPONENTS.md#distortion) | `DistortionRenderPlugin`, `DistortionWaves` | Fullscreen radial space-warp shockwave and inward-pinch lensing post-process pass (up to 4 concurrent waves). |
+| [`heat_haze`](docs/COMPONENTS.md#heat_haze) | `HeatHazeRenderPlugin`, `Haze`, `HeatHazeNoise` | Fullscreen shimmering heat-haze distortion above fires, vents, or lava (up to 8 world-space emitters). |
+| [`grade`](docs/COMPONENTS.md#grade) | `GradeRenderPlugin`, `Grade`, `GradeTables` | Fullscreen 3D-LUT color grading and lighting-tint post-process pass with smooth LUT blending. |
+| [`glow`](docs/COMPONENTS.md#glow) | `GlowRenderPlugin`, `Glow`, `CardLook` | Multi-pass sRGB 2D bloom/glow and optional card vignette post-process pass. |
+| [`health_bar`](docs/COMPONENTS.md#health_bar) | `HealthBar`, `HealthBarStyle`, `spawn_health_bar` | Arcade boss health bar with delayed trailing damage gauge and post-death hide countdown. |
+
+### Assets, Audio, Persistence & Tooling
+
+| Module | Plugin / Entry Point | Purpose |
+| :--- | :--- | :--- |
+| [`assets`](docs/COMPONENTS.md#assets) | `PngAssetCache`, `SpriteSheet`, `Canvas`, `BitmapFont` | Synchronous PNG loading with hot-reloadable handles, sprite sheet slicing, RGBA pixel canvases, and bitmap font rendering. |
+| [`remote_assets`](docs/COMPONENTS.md#remote_assets) | `AssetBootstrapPlugin`, `AssetSpec`, `sync_packs` | Portable asset directory discovery and on-demand HTTPS/S3/R2 `.tar.gz` pack downloader with SHA-256 verification and embedded Bevy setup UI (`feature = "remote_assets"`). |
+| [`sound`](docs/COMPONENTS.md#sound) | `PlaySound`, `Hum`, `Hearing`, `MusicFade` | Distance-attenuated one-shot and looping level audio (paused during time freeze, silenced during cutscenes), PCM WAV validation, and background music crossfades. |
+| [`saves`](docs/COMPONENTS.md#saves) | `SaveFile` | Atomic JSON save files in OS user config/data directories that preserve corrupt files by setting them aside. |
+| [`json`](docs/COMPONENTS.md#json) | `parse_json`, `JsonValue` | Strict, zero-dependency RFC 8259 JSON parser and serializer. |
+| [`hot_reload`](docs/COMPONENTS.md#hot_reload) | `HotReloadWatcher`, `ReloadEvent` | Live file polling and atomic hot reload for maps, cutscenes, and PNG images while the game runs. |
+| [`window`](docs/COMPONENTS.md#window) | `WindowControlsPlugin`, `initial_window_mode` | Environment-driven borderless fullscreen, runtime `F11` / `Alt+Enter` / `Cmd+F` fullscreen toggle, and startup maximization. |
+| [`capture`](docs/COMPONENTS.md#capture) | `Capture`, `parse_steps` | Headless offscreen frame capture driven by scripted key sequences from environment variables for automated visual testing. |
+
+---
+
+## Development & Checks
+
+Run all checks before tagging a release:
 
 ```bash
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
 ```

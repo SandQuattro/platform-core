@@ -1,4 +1,20 @@
-//! Reusable 2D platformer building blocks on top of Bevy.
+//! Reusable 2D platformer building blocks on top of Bevy `0.20.1`.
+//!
+//! Add [`PlatformerCorePlugin`] to register the core headless-safe resources,
+//! messages, and [`CoreSystemSet`] schedule (`HotReload` -> `Input` ->
+//! `Interact` -> `Cutscene` -> `Physics` -> `Camera`), then attach any
+//! optional render or lifecycle plugins you need:
+//! - [`window::WindowControlsPlugin`] — borderless fullscreen toggle and startup maximize.
+//! - `remote_assets::AssetBootstrapPlugin` *(feature `remote_assets`)* — HTTPS pack sync UI.
+//! - [`air::AirPlugin`] — ambient wrapping motes and foliage drifters.
+//! - [`sway::SwayRenderPlugin`] — GPU bend/turn shader for [`sway::SwayMaterial`].
+//! - [`distortion::DistortionRenderPlugin`] — radial space-warp shockwaves.
+//! - [`heat_haze::HeatHazeRenderPlugin`] — shimmering heat-haze emitters.
+//! - [`grade::GradeRenderPlugin`] — 3D-LUT color grading and lighting tint.
+//! - [`glow::GlowRenderPlugin`] — multi-pass sRGB bloom and card vignette.
+//!
+//! See the repository `README.md` and `docs/COMPONENTS.md` for a full
+//! module-by-module guide and examples.
 
 pub mod air;
 pub mod assets;
