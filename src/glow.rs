@@ -23,12 +23,39 @@ use bevy::render::{Render, RenderApp, RenderStartup, RenderSystems};
 use crate::grade::GradePass;
 
 /// Attached to a 2D camera whose bright pixels emit bloom/glow.
-#[derive(Component, ExtractComponent, ShaderType, Clone, Copy, PartialEq, Debug)]
-#[extract_app(bevy::render::RenderApp)]
+#[derive(Component, Clone, Copy, PartialEq, Debug)]
 pub struct Glow {
     pub intensity: f32,
     /// Luminance threshold above which pixels contribute to glow.
     pub threshold: f32,
+}
+
+/// 16-byte aligned GPU uniform extracted from [`Glow`] (required by WebGL 2.0).
+#[derive(Component, ShaderType, Clone, Copy, Debug)]
+struct GlowUniform {
+    intensity: f32,
+    threshold: f32,
+    _pad: Vec2,
+}
+
+impl bevy::render::sync_component::SyncComponent<RenderApp> for GlowUniform {
+    type Target = Self;
+}
+
+impl ExtractComponent<RenderApp> for GlowUniform {
+    type QueryData = &'static Glow;
+    type QueryFilter = ();
+    type Out = Self;
+
+    fn extract_component(
+        glow: bevy::ecs::query::QueryItem<'_, '_, Self::QueryData>,
+    ) -> Option<Self> {
+        Some(Self {
+            intensity: glow.intensity,
+            threshold: glow.threshold,
+            _pad: Vec2::ZERO,
+        })
+    }
 }
 
 /// Optional companion to [`Glow`] enabling card-style screen-blend glow plus
@@ -142,8 +169,8 @@ impl Plugin for GlowRenderPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "glow.wgsl");
         app.add_plugins((
-            ExtractComponentPlugin::<Glow>::default(),
-            UniformComponentPlugin::<Glow>::default(),
+            ExtractComponentPlugin::<GlowUniform>::default(),
+            UniformComponentPlugin::<GlowUniform>::default(),
             ExtractComponentPlugin::<CardLook>::default(),
         ));
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
@@ -190,7 +217,7 @@ fn init_pipelines(
                 texture(),
                 texture(),
                 sampler(SamplerBindingType::Filtering),
-                uniform_buffer::<Glow>(true),
+                uniform_buffer::<GlowUniform>(true),
             ),
         ),
     );
@@ -245,7 +272,12 @@ fn prepare_textures(
     mut commands: Commands,
     mut cache: ResMut<TextureCache>,
     device: Res<RenderDevice>,
-    views: Query<(Entity, &ExtractedCamera, Has<Glow>, Has<GlowTextures>)>,
+    views: Query<(
+        Entity,
+        &ExtractedCamera,
+        Has<GlowUniform>,
+        Has<GlowTextures>,
+    )>,
 ) {
     for (view, camera, shown, prepared) in &views {
         let Some(size) = camera.physical_viewport_size.filter(|_| shown) else {
@@ -281,13 +313,13 @@ fn prepare_textures(
 fn draw_glow(
     view: ViewQuery<(
         &ViewTarget,
-        &DynamicUniformIndex<Glow>,
+        &DynamicUniformIndex<GlowUniform>,
         Option<&CardLook>,
         &GlowTextures,
     )>,
     pipelines: Res<GlowPipelines>,
     cache: Res<PipelineCache>,
-    uniforms: Res<ComponentUniforms<Glow>>,
+    uniforms: Res<ComponentUniforms<GlowUniform>>,
     mut ctx: RenderContext,
 ) {
     let (target, index, card, textures) = view.into_inner();

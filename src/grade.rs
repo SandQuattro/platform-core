@@ -25,8 +25,7 @@ use crate::heat_haze::HeatHazePass;
 
 /// On a camera whose rendered output is color-graded through a pair of LUTs and
 /// multiplied by a light tint.
-#[derive(Component, ExtractComponent, ShaderType, Clone, Copy, PartialEq, Debug)]
-#[extract_app(bevy::render::RenderApp)]
+#[derive(Component, Clone, Copy, PartialEq, Debug)]
 pub struct Grade {
     /// RGB multiplier applied to the rendered picture.
     pub light: Vec3,
@@ -36,6 +35,40 @@ pub struct Grade {
     pub to: u32,
     /// `1` = affect only pixels drawn by this camera (alpha mask), `0` = whole frame.
     pub own: u32,
+}
+
+/// 32-byte aligned GPU uniform extracted from [`Grade`] (required by WebGL 2.0).
+#[derive(Component, ShaderType, Clone, Copy, Debug)]
+struct GradeUniform {
+    light: Vec3,
+    blend: f32,
+    from: u32,
+    to: u32,
+    own: u32,
+    _pad: u32,
+}
+
+impl bevy::render::sync_component::SyncComponent<RenderApp> for GradeUniform {
+    type Target = Self;
+}
+
+impl ExtractComponent<RenderApp> for GradeUniform {
+    type QueryData = &'static Grade;
+    type QueryFilter = ();
+    type Out = Self;
+
+    fn extract_component(
+        grade: bevy::ecs::query::QueryItem<'_, '_, Self::QueryData>,
+    ) -> Option<Self> {
+        Some(Self {
+            light: grade.light,
+            blend: grade.blend,
+            from: grade.from,
+            to: grade.to,
+            own: grade.own,
+            _pad: 0,
+        })
+    }
 }
 
 impl Grade {
@@ -77,8 +110,8 @@ impl Plugin for GradeRenderPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "grade.wgsl");
         app.add_plugins((
-            ExtractComponentPlugin::<Grade>::default(),
-            UniformComponentPlugin::<Grade>::default(),
+            ExtractComponentPlugin::<GradeUniform>::default(),
+            UniformComponentPlugin::<GradeUniform>::default(),
             ExtractResourcePlugin::<GradeTables>::default(),
         ));
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
@@ -122,7 +155,7 @@ fn init_pipelines(
                 texture_2d(TextureSampleType::Float { filterable: false }),
                 texture_2d(TextureSampleType::Float { filterable: true }),
                 sampler(SamplerBindingType::Filtering),
-                uniform_buffer::<Grade>(true),
+                uniform_buffer::<GradeUniform>(true),
             ),
         ),
     );
@@ -154,7 +187,7 @@ fn init_pipelines(
 }
 
 fn forget_cover(
-    view: ViewQuery<&ViewTarget, With<Grade>>,
+    view: ViewQuery<&ViewTarget, With<GradeUniform>>,
     pipelines: Res<GradePipelines>,
     cache: Res<PipelineCache>,
     mut ctx: RenderContext,
@@ -186,12 +219,12 @@ fn forget_cover(
 }
 
 fn draw_grade(
-    view: ViewQuery<(&ViewTarget, &DynamicUniformIndex<Grade>), With<Grade>>,
+    view: ViewQuery<(&ViewTarget, &DynamicUniformIndex<GradeUniform>), With<GradeUniform>>,
     pipelines: Res<GradePipelines>,
     cache: Res<PipelineCache>,
     tables: Option<Res<GradeTables>>,
     images: Res<RenderAssets<GpuImage>>,
-    uniforms: Res<ComponentUniforms<Grade>>,
+    uniforms: Res<ComponentUniforms<GradeUniform>>,
     mut ctx: RenderContext,
 ) {
     let (target, index) = view.into_inner();

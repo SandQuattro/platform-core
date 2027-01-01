@@ -16,6 +16,7 @@ struct FullscreenVertexOutput {
 struct Glow {
     intensity: f32,
     threshold: f32,
+    _pad: vec2<f32>,
 };
 
 @group(0) @binding(3) var<uniform> glow: Glow;

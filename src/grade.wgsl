@@ -9,6 +9,7 @@ struct Grade {
     after: u32,
     // 1 = only the layer whose cover is in the alpha of the picture.
     own: u32,
+    _pad: u32,
 };
 
 @group(0) @binding(0) var picture: texture_2d<f32>;
