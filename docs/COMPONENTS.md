@@ -49,11 +49,13 @@ This guide documents every module, plugin, resource, and component in `platforme
    - [`assets`](#assets)
    - [`remote_assets`](#remote_assets)
    - [`sound`](#sound)
+   - [`footsteps`](#footsteps)
    - [`saves`](#saves)
    - [`json`](#json)
    - [`hot_reload`](#hot_reload)
    - [`window`](#window)
    - [`capture`](#capture)
+   - [`editor`](#editor)
 
 ---
 
@@ -538,6 +540,13 @@ Distance-attenuated spatial 2D audio, looping ambient hums, PCM WAV validation, 
   - `MusicFade`, `replace_music_track<M>`, `set_music_volume<M>`: crossfade and switch background music entities tagged with marker component `M`.
 - **Usage:** `PlatformerCorePlugin` runs `play_sounds`, `hum`, and `hold_sounds` after `CoreSystemSet::Camera`. Pause Bevy `Time` to hold active level sounds; active cutscenes automatically silence them.
 
+### `footsteps`
+
+Surface-aware footstep and character voice primitives.
+
+- **Key types & helpers:** `SurfaceKind` (`Dirt`, `Stone`, `Metal`, `Wood`, `Grass`, `Slime`), `TreadMove` (`Step`, `Rung`, `Bump`, `Jump`, `WallJump`, `Stab`, `Climb`, `LeaveLadder`, `Land`, `Flip`, `Roll`, `Push`), `VoiceCooldowns`, `is_soon`, `probe_first_surface`, `probe_wall_beside`, `probe_ceiling_above`.
+- **Usage:** Map your game's tile IDs into `SurfaceKind`, probe walls/ceilings via `probe_wall_beside` / `probe_ceiling_above`, and gate rapid voice effort clips with `VoiceCooldowns` + `is_soon`.
+
 ### `saves`
 
 Atomic JSON save files stored in platform-appropriate user directories (macOS `Application Support`, Linux `XDG_DATA_HOME`, Windows `APPDATA`).
@@ -578,3 +587,10 @@ Headless offscreen frame capture driven by scripted key sequences for determinis
   - `<PREFIX>_KEYS`: space-separated scripted inputs such as `"R60 RJ20 .30"` (hold right 60 frames, right+jump 20 frames, wait 30 frames).
   - `<PREFIX>_EVERY`: save every *N*th frame.
   - `<PREFIX>_RATE`: fixed capture frame rate (default `60` Hz).
+
+### `editor`
+
+Reusable 2D level editor tools, bounded Undo/Redo snapshots, grid brush helpers, and deterministic procedural level-generation RNG.
+
+- **Key types & helpers:** `EditorTool` (`Terrain`, `Backwall`, `Doodad`, `Spawn`), `TileBrush`, `DoodadBrush`, `GridHistory<T>` (`push`, `undo`, `redo`, `can_undo`, `can_redo`, `clear`), `paint_rect_u8`, `flood_fill_u8`, `world_to_editor_cell`, `cycle_index`, `ProcgenRng`.
+- **Usage:** Store `GridHistory<LevelDraft>` alongside your editor state to add Undo/Redo (`push` before mutating), use `paint_rect_u8` / `flood_fill_u8` for fast terrain brushes, and seed reproducible procedural levels with `ProcgenRng::new(seed)`.

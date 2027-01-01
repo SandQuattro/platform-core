@@ -22,7 +22,7 @@ Games pin an explicit release tag so upstream updates are opt-in:
 ```toml
 [dependencies]
 bevy = { version = "=0.20.1", default-features = false, features = ["2d", "bevy_audio", "wav"] }
-platformer-core = { git = "https://github.com/SandQuattro/platform-core", tag = "v0.31.0" }
+platformer-core = { git = "https://github.com/SandQuattro/platform-core", tag = "v0.32.0" }
 ```
 
 To test local changes in a game before cutting a new tag, add a temporary patch (do not commit it):
@@ -42,7 +42,7 @@ platformer-core = { path = "../platformer-core" }
 To disable optional features (for a minimal offline build):
 
 ```toml
-platformer-core = { git = "https://github.com/SandQuattro/platform-core", tag = "v0.31.0", default-features = false }
+platformer-core = { git = "https://github.com/SandQuattro/platform-core", tag = "v0.32.0", default-features = false }
 ```
 
 ### 3. Wire plugins into Bevy
@@ -162,11 +162,13 @@ For full API breakdowns, setup steps, and code examples for every module, see **
 | [`assets`](docs/COMPONENTS.md#assets) | `PngAssetCache`, `SpriteSheet`, `Canvas`, `BitmapFont` | Synchronous PNG loading with hot-reloadable handles, sprite sheet slicing, RGBA pixel canvases, and bitmap font rendering. |
 | [`remote_assets`](docs/COMPONENTS.md#remote_assets) | `AssetBootstrapPlugin`, `AssetSpec`, `sync_packs` | Portable asset directory discovery and on-demand HTTPS/S3/R2 `.tar.gz` pack downloader with SHA-256 verification and embedded Bevy setup UI (`feature = "remote_assets"`). |
 | [`sound`](docs/COMPONENTS.md#sound) | `PlaySound`, `Hum`, `Hearing`, `MusicFade` | Distance-attenuated one-shot and looping level audio (paused during time freeze, silenced during cutscenes), PCM WAV validation, and background music crossfades. |
+| [`footsteps`](docs/COMPONENTS.md#footsteps) | `SurfaceKind`, `TreadMove`, `VoiceCooldowns`, `probe_wall_beside` | Surface-aware footstep/movement classification, voice cooldown rate-limiting, and solid-tile surface probes. |
 | [`saves`](docs/COMPONENTS.md#saves) | `SaveFile` | Atomic JSON save files in OS user config/data directories that preserve corrupt files by setting them aside. |
 | [`json`](docs/COMPONENTS.md#json) | `parse_json`, `JsonValue` | Strict, zero-dependency RFC 8259 JSON parser and serializer. |
 | [`hot_reload`](docs/COMPONENTS.md#hot_reload) | `HotReloadWatcher`, `ReloadEvent` | Live file polling and atomic hot reload for maps, cutscenes, and PNG images while the game runs. |
 | [`window`](docs/COMPONENTS.md#window) | `WindowControlsPlugin`, `initial_window_mode` | Environment-driven borderless fullscreen, runtime `F11` / `Alt+Enter` / `Cmd+F` fullscreen toggle, and startup maximization. |
 | [`capture`](docs/COMPONENTS.md#capture) | `Capture`, `parse_steps` | Headless offscreen frame capture driven by scripted key sequences from environment variables for automated visual testing. |
+| [`editor`](docs/COMPONENTS.md#editor) | `EditorTool`, `GridHistory`, `paint_rect_u8`, `flood_fill_u8`, `ProcgenRng` | 2D level editor tools, tile/entity brushes, bounded Undo/Redo stack, rectangle & flood-fill grid brushes, and deterministic procgen RNG. |
 
 ---
 
