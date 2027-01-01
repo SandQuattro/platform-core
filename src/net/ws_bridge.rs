@@ -15,7 +15,7 @@
 //!   over a `TCP_NODELAY` TLS WebSocket stream in a background thread.
 
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,6 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const DEFAULT_WS_BRIDGE_PORT: u16 = 7778;
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const OP_CONTINUATION: u8 = 0x0;
 const OP_BINARY: u8 = 0x2;
 const OP_CLOSE: u8 = 0x8;
 const OP_PING: u8 = 0x9;
@@ -247,15 +248,23 @@ fn write_ws_frame<W: Write>(
 
 fn read_exact_or_timeout<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<bool> {
     let mut read = 0;
+    let mut spins = 0u32;
     while read < buf.len() {
         match reader.read(&mut buf[read..]) {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof")),
-            Ok(n) => read += n,
+            Ok(n) => {
+                read += n;
+                spins = 0;
+            }
             Err(e)
                 if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
             {
                 if read == 0 {
                     return Ok(false);
+                }
+                spins += 1;
+                if spins > 2500 {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "ws header timeout"));
                 }
                 // Finish reading the rest of an already-started frame.
                 thread::sleep(Duration::from_millis(1));
@@ -292,45 +301,78 @@ fn read_exact_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<()> {
 }
 
 fn read_ws_frame<R: Read>(reader: &mut R) -> io::Result<Option<WsFrame>> {
-    let mut head = [0u8; 2];
-    if !read_exact_or_timeout(reader, &mut head)? {
-        return Ok(None);
-    }
-    let opcode = head[0] & 0x0F;
-    let masked = (head[1] & 0x80) != 0;
-    let mut len = (head[1] & 0x7F) as usize;
-    if len == 126 {
-        let mut ext = [0u8; 2];
-        read_exact_full(reader, &mut ext)?;
-        len = u16::from_be_bytes(ext) as usize;
-    } else if len == 127 {
-        let mut ext = [0u8; 8];
-        read_exact_full(reader, &mut ext)?;
-        len = u64::from_be_bytes(ext) as usize;
-    }
-    if len > MAX_WS_PAYLOAD {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "ws frame too large",
-        ));
-    }
-    let mask = if masked {
-        let mut m = [0u8; 4];
-        read_exact_full(reader, &mut m)?;
-        Some(m)
-    } else {
-        None
-    };
-    let mut payload = vec![0u8; len];
-    if len > 0 {
-        read_exact_full(reader, &mut payload)?;
-    }
-    if let Some(m) = mask {
-        for (i, b) in payload.iter_mut().enumerate() {
-            *b ^= m[i & 3];
+    let mut first_opcode = None;
+    let mut acc: Vec<u8> = Vec::new();
+    loop {
+        let mut head = [0u8; 2];
+        if first_opcode.is_none() {
+            if !read_exact_or_timeout(reader, &mut head)? {
+                return Ok(None);
+            }
+        } else {
+            read_exact_full(reader, &mut head)?;
+        }
+        let fin = (head[0] & 0x80) != 0;
+        let opcode = head[0] & 0x0F;
+        let masked = (head[1] & 0x80) != 0;
+        let mut len = (head[1] & 0x7F) as usize;
+        if len == 126 {
+            let mut ext = [0u8; 2];
+            read_exact_full(reader, &mut ext)?;
+            len = u16::from_be_bytes(ext) as usize;
+        } else if len == 127 {
+            let mut ext = [0u8; 8];
+            read_exact_full(reader, &mut ext)?;
+            len = u64::from_be_bytes(ext) as usize;
+        }
+        if len > MAX_WS_PAYLOAD || acc.len().saturating_add(len) > MAX_WS_PAYLOAD {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ws frame too large",
+            ));
+        }
+        let mask = if masked {
+            let mut m = [0u8; 4];
+            read_exact_full(reader, &mut m)?;
+            Some(m)
+        } else {
+            None
+        };
+        let mut payload = vec![0u8; len];
+        if len > 0 {
+            read_exact_full(reader, &mut payload)?;
+        }
+        if let Some(m) = mask {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= m[i & 3];
+            }
+        }
+        // Control frames (PING/PONG/CLOSE, opcode >= 0x8) are never fragmented.
+        if opcode >= 0x8 {
+            return Ok(Some(WsFrame { opcode, payload }));
+        }
+        if first_opcode.is_none() {
+            if fin {
+                return Ok(Some(WsFrame { opcode, payload }));
+            }
+            first_opcode = Some(opcode);
+            acc = payload;
+        } else {
+            if opcode != OP_CONTINUATION {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "expected ws continuation frame",
+                ));
+            }
+            acc.extend_from_slice(&payload);
+            if fin {
+                return Ok(Some(WsFrame {
+                    opcode: first_opcode.unwrap_or(OP_BINARY),
+                    payload: acc,
+                }));
+            }
         }
     }
-    Ok(Some(WsFrame { opcode, payload }))
 }
 
 fn read_http_headers<R: Read>(reader: &mut R) -> io::Result<String> {
@@ -463,19 +505,23 @@ fn handle_host_ws_client(
     udp.set_nonblocking(true)?;
 
     let _ = stream.set_read_timeout(Some(Duration::from_millis(5)));
-    let mut writer_stream = stream.try_clone()?;
+    let writer_stream = Arc::new(Mutex::new(stream.try_clone()?));
+    let writer_stream_tx = Arc::clone(&writer_stream);
     let udp_recv = udp.try_clone()?;
     let done = Arc::new(AtomicBool::new(false));
     let done_tx = Arc::clone(&done);
     let stop_tx = Arc::clone(&stop);
 
-    // Pump UDP (Host UdpNetPeer) -> WebSocket client.
+    // Pump UDP (Host UdpNetPeer) -> WebSocket client (serialized under `writer_stream` mutex).
     let writer_handle = thread::spawn(move || {
         let mut buf = [0u8; 2048];
         while !stop_tx.load(Ordering::Relaxed) && !done_tx.load(Ordering::Relaxed) {
             match udp_recv.recv(&mut buf) {
                 Ok(n) if n > 0 => {
-                    if write_ws_frame(&mut writer_stream, OP_BINARY, &buf[..n], false).is_err() {
+                    let ok = writer_stream_tx.lock().ok().is_some_and(|mut w| {
+                        write_ws_frame(&mut *w, OP_BINARY, &buf[..n], false).is_ok()
+                    });
+                    if !ok {
                         break;
                     }
                 }
@@ -497,12 +543,17 @@ fn handle_host_ws_client(
                     let _ = udp.send(&frame.payload);
                 }
                 OP_PING => {
-                    if write_ws_frame(&mut stream, OP_PONG, &frame.payload, false).is_err() {
+                    let ok = writer_stream.lock().ok().is_some_and(|mut w| {
+                        write_ws_frame(&mut *w, OP_PONG, &frame.payload, false).is_ok()
+                    });
+                    if !ok {
                         break;
                     }
                 }
                 OP_CLOSE => {
-                    let _ = write_ws_frame(&mut stream, OP_CLOSE, &[], false);
+                    if let Ok(mut w) = writer_stream.lock() {
+                        let _ = write_ws_frame(&mut *w, OP_CLOSE, &[], false);
+                    }
                     break;
                 }
                 _ => {}
@@ -589,9 +640,8 @@ impl WsClientBridge {
 impl Drop for WsClientBridge {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
+        // Detach instead of blocking the Bevy UI thread while a slow DNS/TCP connect times out.
+        let _ = self.handle.take();
     }
 }
 
@@ -649,8 +699,34 @@ fn run_client_bridge(
     connected: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) -> Result<(), String> {
-    let tcp = TcpStream::connect((url.host.as_str(), url.port))
-        .map_err(|e| format!("WS CONNECT FAILED ({}:{}): {e}", url.host, url.port))?;
+    let addrs: Vec<SocketAddr> = (url.host.as_str(), url.port)
+        .to_socket_addrs()
+        .map_err(|e| format!("WS DNS FAILED ({}:{}): {e}", url.host, url.port))?
+        .collect();
+    let mut tcp_opt = None;
+    let mut last_err = None;
+    for addr in addrs {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
+            Ok(s) => {
+                tcp_opt = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let tcp = tcp_opt.ok_or_else(|| {
+        format!(
+            "WS CONNECT FAILED ({}:{}): {}",
+            url.host,
+            url.port,
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "no addresses".to_string())
+        )
+    })?;
     let _ = tcp.set_nodelay(true);
     let _ = tcp.set_read_timeout(Some(Duration::from_secs(8)));
     let _ = tcp.set_write_timeout(Some(Duration::from_secs(8)));

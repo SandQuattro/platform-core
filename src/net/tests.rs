@@ -479,3 +479,122 @@ fn udp_relay_server_creates_joins_and_forwards_packets() {
     let (n3, _) = host_sock.recv_from(&mut buf).unwrap();
     assert_eq!(&buf[..n3], b"BROFORCE_RELAY");
 }
+
+#[test]
+fn reliable_session_transition_delivers_fifo_without_ack_and_drop() {
+    let mut host = UdpNetPeer::host(0, "FIFO ROOM", "HOST").unwrap();
+    let connect_addr = SocketAddr::from(([127, 0, 0, 1], host.local_addr().port()));
+    let mut client = UdpNetPeer::connect(connect_addr, "CLIENT").unwrap();
+
+    let mut now = 1.0;
+    for _ in 0..40 {
+        let _ = client.poll(now);
+        let _ = host.poll(now);
+        if client.is_connected() && !host.connected_peers().is_empty() {
+            break;
+        }
+        now += 0.05;
+        thread::sleep(Duration::from_millis(3));
+    }
+    assert!(client.is_connected());
+
+    // Host bumps session_id and immediately sends SceneStart + TerrainFullRle + TerrainDelta
+    // before Client has had any chance to call `set_session_id`.
+    let new_sid = host.bump_session_id();
+    host.send_reliable(PeerId(1), b"SCENE_START", true, now);
+    host.send_reliable(PeerId(1), b"TERRAIN_FULL", false, now);
+    host.send_reliable(PeerId(1), b"TERRAIN_DELTA_1", false, now);
+    host.send_reliable(PeerId(1), b"TERRAIN_DELTA_2", false, now);
+
+    // Oversized unreliable payload must be dropped safely rather than truncated.
+    host.send_unreliable(PeerId(1), &vec![0xAA; MAX_CHUNK_PAYLOAD + 128], true);
+
+    thread::sleep(Duration::from_millis(15));
+    let mut received: Vec<(u8, Vec<u8>)> = Vec::new();
+    let mut saw_unreliable = false;
+    for _ in 0..20 {
+        for ev in client.poll(now) {
+            match ev {
+                NetEvent::ReliableMessage {
+                    session_id,
+                    payload,
+                    ..
+                } => received.push((session_id, payload)),
+                NetEvent::UnreliableMessage { .. } => saw_unreliable = true,
+                _ => {}
+            }
+        }
+        if received.len() == 4 {
+            break;
+        }
+        now += 0.02;
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !saw_unreliable,
+        "oversized unreliable datagram must be dropped"
+    );
+    assert_eq!(
+        received,
+        vec![
+            (new_sid, b"SCENE_START".to_vec()),
+            (new_sid, b"TERRAIN_FULL".to_vec()),
+            (new_sid, b"TERRAIN_DELTA_1".to_vec()),
+            (new_sid, b"TERRAIN_DELTA_2".to_vec()),
+        ]
+    );
+}
+
+#[test]
+fn client_handshake_times_out_and_full_room_rejects() {
+    // 1. Timeout against an unreachable local port (no host bound).
+    let unused = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let dead_addr = unused.local_addr().unwrap();
+    drop(unused);
+    let mut lonely = UdpNetPeer::connect(dead_addr, "LONELY").unwrap();
+    let _ = lonely.poll(1.0);
+    let events = lonely.poll(10.0);
+    assert!(
+        events.iter().any(
+            |e| matches!(e, NetEvent::PeerDisconnected { peer, reason } if *peer == PeerId::HOST && reason.contains("timed out"))
+        ),
+        "handshake must time out cleanly, got: {events:?}"
+    );
+
+    // 2. Full room (3 remote clients fill slots 1..=3; 4th remote client gets ROOM FULL).
+    let mut host = UdpNetPeer::host(0, "FULL ROOM", "HOST").unwrap();
+    let host_addr = SocketAddr::from(([127, 0, 0, 1], host.local_addr().port()));
+    let mut clients: Vec<UdpNetPeer> = (0..3)
+        .map(|i| UdpNetPeer::connect(host_addr, format!("P{}", i + 2)).unwrap())
+        .collect();
+    let mut now = 1.0;
+    for _ in 0..40 {
+        for c in &mut clients {
+            let _ = c.poll(now);
+        }
+        let _ = host.poll(now);
+        if clients.iter().all(|c| c.is_connected()) {
+            break;
+        }
+        now += 0.05;
+        thread::sleep(Duration::from_millis(3));
+    }
+    assert!(clients.iter().all(|c| c.is_connected()));
+
+    let mut extra = UdpNetPeer::connect(host_addr, "EXTRA").unwrap();
+    let mut rejected = None;
+    for _ in 0..30 {
+        for ev in extra.poll(now) {
+            if let NetEvent::PeerDisconnected { reason, .. } = ev {
+                rejected = Some(reason);
+            }
+        }
+        let _ = host.poll(now);
+        if rejected.is_some() {
+            break;
+        }
+        now += 0.05;
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(rejected.as_deref(), Some("ROOM FULL"));
+}

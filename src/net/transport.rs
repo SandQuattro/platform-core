@@ -1,7 +1,7 @@
 //! Non-blocking UDP transport with reliable/unreliable channels, MTU chunking,
 //! `SessionId` filtering, ping keepalive, and LAN broadcast discovery.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 
@@ -18,6 +18,7 @@ pub const DEFAULT_DISCOVERY_PORT: u16 = 47777;
 const RETRANSMIT_INTERVAL: f64 = 0.10;
 const PING_INTERVAL: f64 = 1.0;
 const PEER_TIMEOUT: f64 = 10.0;
+const HELLO_TIMEOUT: f64 = 8.0;
 const LAN_BEACON_INTERVAL: f64 = 1.0;
 const LAN_ROOM_TTL: f64 = 4.0;
 
@@ -70,7 +71,9 @@ struct RemotePeer {
     addr: SocketAddr,
     name: String,
     ping: PingTracker,
-    seen_reliable: HashSet<u32>,
+    tx_reliable_seq: u32,
+    rx_next_reliable_seq: u32,
+    rx_reorder: BTreeMap<u32, (u8, Vec<u8>)>,
     assemblies: HashMap<u32, ChunkAssembly>,
 }
 
@@ -90,6 +93,7 @@ pub struct UdpNetPeer {
     /// Client-side host address while connecting / connected.
     host_addr: Option<SocketAddr>,
     client_connected: bool,
+    hello_started_at: Option<f64>,
     last_hello_sent: f64,
     /// Host-side LAN beacon state.
     beacon_meta: Option<(String, String, u8, bool)>,
@@ -128,6 +132,7 @@ impl UdpNetPeer {
             pending_reliable: HashMap::new(),
             host_addr: None,
             client_connected: false,
+            hello_started_at: None,
             last_hello_sent: -10.0,
             beacon_meta: Some((room_name.into(), "CAMPAIGN".to_string(), 1, false)),
             last_beacon_sent: -10.0,
@@ -158,6 +163,7 @@ impl UdpNetPeer {
             pending_reliable: HashMap::new(),
             host_addr: Some(host_addr),
             client_connected: false,
+            hello_started_at: None,
             last_hello_sent: -10.0,
             beacon_meta: None,
             last_beacon_sent: -10.0,
@@ -196,6 +202,7 @@ impl UdpNetPeer {
             pending_reliable: HashMap::new(),
             host_addr: None,
             client_connected: false,
+            hello_started_at: None,
             last_hello_sent: -10.0,
             beacon_meta: None,
             last_beacon_sent: -10.0,
@@ -309,6 +316,9 @@ impl UdpNetPeer {
 
     /// Sends an unreliable datagram (dropped if > `MAX_CHUNK_PAYLOAD`).
     pub fn send_unreliable(&mut self, target: PeerId, payload: &[u8], ignore_session: bool) {
+        if payload.len() > MAX_CHUNK_PAYLOAD {
+            return;
+        }
         let Some(addr) = self.target_addr(target) else {
             return;
         };
@@ -333,7 +343,8 @@ impl UdpNetPeer {
         }
     }
 
-    /// Sends a reliable message (automatically split into MTU-safe chunks if needed).
+    /// Sends a reliable message (automatically split into MTU-safe chunks if needed)
+    /// with strict per-peer FIFO ordering.
     pub fn send_reliable(
         &mut self,
         target: PeerId,
@@ -341,10 +352,14 @@ impl UdpNetPeer {
         ignore_session: bool,
         now: f64,
     ) {
-        let Some(addr) = self.target_addr(target) else {
-            return;
+        let (addr, seq) = match self.peers_by_id.get_mut(&target) {
+            Some(peer) => {
+                let s = peer.tx_reliable_seq;
+                peer.tx_reliable_seq = peer.tx_reliable_seq.wrapping_add(1).max(1);
+                (peer.addr, s)
+            }
+            None => return,
         };
-        let seq = self.alloc_seq();
         let chunks: Vec<&[u8]> = if payload.is_empty() {
             vec![&[]]
         } else {
@@ -388,26 +403,35 @@ impl UdpNetPeer {
     pub fn poll(&mut self, now: f64) -> Vec<NetEvent> {
         let mut events = Vec::new();
 
-        // 1. Client handshake retry while awaiting `Welcome`.
+        // 1. Client handshake retry while awaiting `Welcome` (with bounded timeout).
         if self.role == NetRole::Client
             && !self.client_connected
             && let Some(host_addr) = self.host_addr
-            && now - self.last_hello_sent >= 0.35
         {
-            self.last_hello_sent = now;
-            let mut w = WireWriter::with_capacity(32);
-            w.write_str(&self.local_name);
-            let frame = PacketFrame {
-                channel: Channel::Hello,
-                session_id: 0,
-                ignore_session: true,
-                seq: self.alloc_seq(),
-                chunk_idx: 0,
-                chunk_total: 1,
-                payload: w.into_bytes(),
+            let started = *self.hello_started_at.get_or_insert(now);
+            if now - started >= HELLO_TIMEOUT {
+                self.host_addr = None;
+                self.hello_started_at = None;
+                events.push(NetEvent::PeerDisconnected {
+                    peer: PeerId::HOST,
+                    reason: "connection timed out".to_string(),
+                });
+            } else if now - self.last_hello_sent >= 0.35 {
+                self.last_hello_sent = now;
+                let mut w = WireWriter::with_capacity(32);
+                w.write_str(&self.local_name);
+                let frame = PacketFrame {
+                    channel: Channel::Hello,
+                    session_id: 0,
+                    ignore_session: true,
+                    seq: self.alloc_seq(),
+                    chunk_idx: 0,
+                    chunk_total: 1,
+                    payload: w.into_bytes(),
+                }
+                .encode();
+                let _ = self.socket.send_to(&frame, host_addr);
             }
-            .encode();
-            let _ = self.socket.send_to(&frame, host_addr);
         }
 
         // 2. Host LAN discovery broadcast.
@@ -613,13 +637,28 @@ impl UdpNetPeer {
                             addr: sender,
                             name: name.clone(),
                             ping: PingTracker::new(now),
-                            seen_reliable: HashSet::new(),
+                            tx_reliable_seq: 1,
+                            rx_next_reliable_seq: 1,
+                            rx_reorder: BTreeMap::new(),
                             assemblies: HashMap::new(),
                         },
                     );
                     events.push(NetEvent::PeerConnected { peer: pid, name });
                     pid
                 } else {
+                    let mut w = WireWriter::with_capacity(16);
+                    w.write_str("ROOM FULL");
+                    let reject = PacketFrame {
+                        channel: Channel::Bye,
+                        session_id: self.session_id,
+                        ignore_session: true,
+                        seq: self.alloc_seq(),
+                        chunk_idx: 0,
+                        chunk_total: 1,
+                        payload: w.into_bytes(),
+                    }
+                    .encode();
+                    let _ = self.socket.send_to(&reject, sender);
                     return;
                 };
                 let mut w = WireWriter::with_capacity(4);
@@ -650,6 +689,7 @@ impl UdpNetPeer {
                 };
                 if !self.client_connected {
                     self.client_connected = true;
+                    self.hello_started_at = None;
                     self.my_peer_id = PeerId(assigned);
                     self.session_id = sid;
                     self.addr_to_peer.insert(sender, PeerId::HOST);
@@ -659,7 +699,9 @@ impl UdpNetPeer {
                             addr: sender,
                             name: "HOST".to_string(),
                             ping: PingTracker::new(now),
-                            seen_reliable: HashSet::new(),
+                            tx_reliable_seq: 1,
+                            rx_next_reliable_seq: 1,
+                            rx_reorder: BTreeMap::new(),
                             assemblies: HashMap::new(),
                         },
                     );
@@ -705,14 +747,28 @@ impl UdpNetPeer {
                 }
             }
             Channel::Bye => {
+                let custom_reason = WireReader::new(&frame.payload)
+                    .read_str()
+                    .filter(|s| !s.is_empty());
                 if let Some(pid) = self.addr_to_peer.remove(&sender) {
                     self.peers_by_id.remove(&pid);
                     if self.role == NetRole::Client && pid == PeerId::HOST {
                         self.client_connected = false;
+                        self.host_addr = None;
                     }
                     events.push(NetEvent::PeerDisconnected {
                         peer: pid,
-                        reason: "left".to_string(),
+                        reason: custom_reason.unwrap_or_else(|| "left".to_string()),
+                    });
+                } else if self.role == NetRole::Client
+                    && !self.client_connected
+                    && self.host_addr == Some(sender)
+                {
+                    self.host_addr = None;
+                    self.hello_started_at = None;
+                    events.push(NetEvent::PeerDisconnected {
+                        peer: PeerId::HOST,
+                        reason: custom_reason.unwrap_or_else(|| "rejected".to_string()),
                     });
                 }
             }
@@ -739,32 +795,20 @@ impl UdpNetPeer {
                 let Some(&pid) = self.addr_to_peer.get(&sender) else {
                     return;
                 };
-                // Always ACK immediately so sender stops retransmitting even if duplicate.
+                // Always ACK immediately so sender stops retransmitting; strict FIFO
+                // reordering below preserves every reliable message across session
+                // transitions without ACK-and-drop data loss.
                 self.send_ack(sender, frame.seq, frame.chunk_idx);
                 let Some(peer) = self.peers_by_id.get_mut(&pid) else {
                     return;
                 };
                 peer.ping.record_heard(now);
-                if peer.seen_reliable.contains(&frame.seq) {
-                    return;
-                }
-                if !frame.ignore_session
-                    && self.session_id != 0
-                    && frame.session_id != self.session_id
+                if frame.seq < peer.rx_next_reliable_seq || peer.rx_reorder.contains_key(&frame.seq)
                 {
                     return;
                 }
-                if frame.chunk_total <= 1 {
-                    peer.seen_reliable.insert(frame.seq);
-                    if peer.seen_reliable.len() > 2048 {
-                        let min_keep = frame.seq.saturating_sub(1024);
-                        peer.seen_reliable.retain(|&s| s >= min_keep);
-                    }
-                    events.push(NetEvent::ReliableMessage {
-                        from: pid,
-                        session_id: frame.session_id,
-                        payload: frame.payload,
-                    });
+                let completed = if frame.chunk_total <= 1 {
+                    Some((frame.session_id, frame.payload))
                 } else {
                     let total = frame.chunk_total as usize;
                     let idx = frame.chunk_idx as usize;
@@ -785,20 +829,32 @@ impl UdpNetPeer {
                         asm.parts[idx] = Some(frame.payload);
                         asm.received += 1;
                     }
-                    if asm.received == asm.total {
+                    let res = if asm.received == asm.total {
                         let done = peer.assemblies.remove(&frame.seq).unwrap();
-                        peer.seen_reliable.insert(frame.seq);
                         let mut full = Vec::new();
                         for part in done.parts.into_iter().flatten() {
                             full.extend_from_slice(&part);
                         }
+                        Some((done.session_id, full))
+                    } else {
+                        None
+                    };
+                    peer.assemblies.retain(|_, a| now - a.created_at < 10.0);
+                    res
+                };
+                if let Some(item) = completed {
+                    peer.rx_reorder.insert(frame.seq, item);
+                    while let Some((sid, payload)) =
+                        peer.rx_reorder.remove(&peer.rx_next_reliable_seq)
+                    {
+                        peer.rx_next_reliable_seq =
+                            peer.rx_next_reliable_seq.wrapping_add(1).max(1);
                         events.push(NetEvent::ReliableMessage {
                             from: pid,
-                            session_id: done.session_id,
-                            payload: full,
+                            session_id: sid,
+                            payload,
                         });
                     }
-                    peer.assemblies.retain(|_, a| now - a.created_at < 10.0);
                 }
             }
             Channel::LanProbe => {
