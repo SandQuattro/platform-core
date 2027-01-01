@@ -25,6 +25,7 @@ use sha2::{Digest, Sha256};
 use tar::Archive;
 
 use crate::json::{JsonValue, parse_json};
+use crate::layers::OffStage;
 use crate::saves::SaveFile;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -735,6 +736,7 @@ fn label_bundle(
 ) -> impl Bundle {
     (
         BootstrapEntity,
+        OffStage,
         Text2d::new(text),
         TextFont {
             font_size: FontSize::Px(size),
@@ -754,11 +756,13 @@ fn spawn_setup_ui(mut commands: Commands, spec: Res<AssetSpec>, form: Res<Bootst
     // Backdrop & card
     commands.spawn((
         BootstrapEntity,
+        OffStage,
         Sprite::from_color(Color::srgb(0.06, 0.07, 0.10), Vec2::new(4000.0, 4000.0)),
         Transform::from_xyz(0.0, 0.0, 0.0),
     ));
     commands.spawn((
         BootstrapEntity,
+        OffStage,
         Sprite::from_color(
             Color::srgb(0.28, 0.34, 0.46),
             Vec2::new(CARD_W + 4.0, CARD_H + 4.0),
@@ -767,6 +771,7 @@ fn spawn_setup_ui(mut commands: Commands, spec: Res<AssetSpec>, form: Res<Bootst
     ));
     commands.spawn((
         BootstrapEntity,
+        OffStage,
         Sprite::from_color(Color::srgb(0.11, 0.13, 0.18), Vec2::new(CARD_W, CARD_H)),
         Transform::from_xyz(0.0, 0.0, 2.0),
     ));
@@ -797,6 +802,7 @@ fn spawn_setup_ui(mut commands: Commands, spec: Res<AssetSpec>, form: Res<Bootst
     ));
     commands.spawn((
         BootstrapEntity,
+        OffStage,
         Sprite::from_color(
             Color::srgb(0.35, 0.55, 0.40),
             Vec2::new(FIELD_W + 2.0, FIELD_H + 2.0),
@@ -805,6 +811,7 @@ fn spawn_setup_ui(mut commands: Commands, spec: Res<AssetSpec>, form: Res<Bootst
     ));
     commands.spawn((
         BootstrapEntity,
+        OffStage,
         Sprite::from_color(Color::srgb(0.05, 0.06, 0.09), Vec2::new(FIELD_W, FIELD_H)),
         Transform::from_xyz(0.0, 34.0, 4.0),
     ));
@@ -829,6 +836,7 @@ fn spawn_setup_ui(mut commands: Commands, spec: Res<AssetSpec>, form: Res<Bootst
     ));
     commands.spawn((
         BootstrapEntity,
+        OffStage,
         Sprite::from_color(
             Color::srgb(0.28, 0.34, 0.46),
             Vec2::new(FIELD_W + 2.0, FIELD_H + 2.0),
@@ -837,6 +845,7 @@ fn spawn_setup_ui(mut commands: Commands, spec: Res<AssetSpec>, form: Res<Bootst
     ));
     commands.spawn((
         BootstrapEntity,
+        OffStage,
         Sprite::from_color(Color::srgb(0.05, 0.06, 0.09), Vec2::new(FIELD_W, FIELD_H)),
         Transform::from_xyz(0.0, -42.0, 4.0),
     ));
@@ -992,16 +1001,19 @@ fn spawn_download_ui(mut commands: Commands, spec: Res<AssetSpec>) {
 
     commands.spawn((
         BootstrapEntity,
+        OffStage,
         Sprite::from_color(Color::srgb(0.06, 0.07, 0.10), Vec2::new(4000.0, 4000.0)),
         Transform::from_xyz(0.0, 0.0, 0.0),
     ));
     commands.spawn((
         BootstrapEntity,
+        OffStage,
         Sprite::from_color(Color::srgb(0.28, 0.34, 0.46), Vec2::new(684.0, 204.0)),
         Transform::from_xyz(0.0, 0.0, 1.0),
     ));
     commands.spawn((
         BootstrapEntity,
+        OffStage,
         Sprite::from_color(Color::srgb(0.11, 0.13, 0.18), Vec2::new(680.0, 200.0)),
         Transform::from_xyz(0.0, 0.0, 2.0),
     ));
@@ -1025,6 +1037,7 @@ fn spawn_download_ui(mut commands: Commands, spec: Res<AssetSpec>) {
     // Progress bar frame & fill
     commands.spawn((
         BootstrapEntity,
+        OffStage,
         Sprite::from_color(
             Color::srgb(0.30, 0.38, 0.50),
             Vec2::new(BAR_W + 2.0, BAR_H + 2.0),
@@ -1033,11 +1046,13 @@ fn spawn_download_ui(mut commands: Commands, spec: Res<AssetSpec>) {
     ));
     commands.spawn((
         BootstrapEntity,
+        OffStage,
         Sprite::from_color(Color::srgb(0.05, 0.06, 0.09), Vec2::new(BAR_W, BAR_H)),
         Transform::from_xyz(0.0, -34.0, 4.0),
     ));
     commands.spawn((
         BootstrapEntity,
+        OffStage,
         ProgressFill,
         Sprite::from_color(Color::srgb(0.26, 0.76, 0.46), Vec2::new(0.0, BAR_H)),
         Anchor::CENTER_LEFT,
@@ -1091,7 +1106,12 @@ fn poll_download(
         if snapshot.bytes_total > 0 {
             let done_mb = snapshot.bytes_done as f64 / (1024.0 * 1024.0);
             let total_mb = snapshot.bytes_total as f64 / (1024.0 * 1024.0);
-            **text = format!("{}  ({done_mb:.1} / {total_mb:.1} MB)", snapshot.status);
+            let pct = ((snapshot.bytes_done as f64 / snapshot.bytes_total as f64) * 100.0)
+                .clamp(0.0, 100.0);
+            **text = format!(
+                "{}  ({done_mb:.1} / {total_mb:.1} MB, {pct:.0}%)",
+                snapshot.status
+            );
         } else {
             **text = snapshot.status.clone();
         }
@@ -1292,5 +1312,55 @@ mod tests {
         source.save(&file).unwrap();
         assert_eq!(AssetSource::load(&file), Some(source));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bootstrap_ui_stays_on_default_layer_with_layers_plugin() {
+        use bevy::camera::visibility::RenderLayers;
+
+        use crate::layers::{LayerDepths, LayersPlugin};
+
+        let mut app = App::new();
+        app.add_plugins((
+            TransformPlugin,
+            LayersPlugin::new(LayerDepths {
+                world: -260.0,
+                front: -85.5,
+                overlay: 500.0,
+            }),
+        ))
+        .insert_resource(AssetSpec {
+            app_name: "test-game".into(),
+            display_name: "Test Game".into(),
+            env_prefix: "TEST_GAME".into(),
+            local_rel: PathBuf::from("assets/local"),
+            bundle_subdir: "test".into(),
+            manifest_dir: None,
+            sentinel: PathBuf::from("sentinel.dat"),
+            optional_packs: Vec::new(),
+        })
+        .insert_resource(BootstrapForm {
+            source: AssetSource::default(),
+            focus_token: false,
+            error: None,
+        })
+        .add_systems(Startup, (spawn_setup_ui, spawn_download_ui));
+
+        app.update();
+
+        let world = app.world_mut();
+        let mut query = world.query_filtered::<(Entity, Option<&RenderLayers>), (
+            With<BootstrapEntity>,
+            Or<(With<Sprite>, With<Text2d>)>,
+        )>();
+        let items: Vec<_> = query.iter(world).collect();
+        assert!(!items.is_empty());
+        for (entity, layers) in items {
+            assert_eq!(
+                layers.cloned().unwrap_or_default(),
+                RenderLayers::default(),
+                "bootstrap entity {entity:?} moved off layer 0"
+            );
+        }
     }
 }
