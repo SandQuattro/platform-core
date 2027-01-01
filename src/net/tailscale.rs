@@ -420,7 +420,7 @@ pub fn copy_to_clipboard(text: &str) -> bool {
         if let Some(mut stdin) = child.stdin.take()
             && stdin.write_all(text.as_bytes()).is_ok()
         {
-            drop(stdin);
+            let _ = stdin;
             if child.wait().is_ok_and(|s| s.success()) {
                 return true;
             }

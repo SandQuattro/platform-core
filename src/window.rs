@@ -56,11 +56,14 @@ pub fn toggle_fullscreen(
 
 /// Maximizes the primary window on startup when running in windowed mode.
 pub fn maximize_window(mut windows: Query<&mut Window, With<PrimaryWindow>>) {
+    #[cfg(not(target_arch = "wasm32"))]
     if let Ok(mut window) = windows.single_mut()
         && window.mode == WindowMode::Windowed
     {
         window.set_maximized(true);
     }
+    #[cfg(target_arch = "wasm32")]
+    let _ = &mut windows;
 }
 
 /// Optional plugin registering [`toggle_fullscreen`] and (when enabled)

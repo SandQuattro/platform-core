@@ -54,7 +54,10 @@ pub mod particles;
 pub mod pathing;
 pub mod physics;
 pub mod rain;
-#[cfg(feature = "remote_assets")]
+#[cfg(all(feature = "remote_assets", not(target_arch = "wasm32")))]
+pub mod remote_assets;
+#[cfg(all(feature = "remote_assets", target_arch = "wasm32"))]
+#[path = "remote_assets_wasm.rs"]
 pub mod remote_assets;
 pub mod rope;
 pub mod saves;

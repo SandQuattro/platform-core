@@ -3,8 +3,11 @@
 //! It is JSON. A new file takes the place of the old one only when it is complete, and
 //! one that cannot be read is set aside and not lost.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::{self, File};
-use std::io::{self, ErrorKind, Write};
+use std::io;
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use bevy::log::warn;
@@ -12,6 +15,7 @@ use bevy::log::warn;
 use crate::json::{JsonValue, parse_json};
 
 /// Where the user keeps the data of programs, in the home folder.
+#[cfg(not(target_arch = "wasm32"))]
 const DATA_FOLDER: &str = if cfg!(target_os = "macos") {
     "Library/Application Support"
 } else {
@@ -21,6 +25,11 @@ const DATA_FOLDER: &str = if cfg!(target_os = "macos") {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SaveFile(PathBuf);
 
+#[cfg(target_arch = "wasm32")]
+fn browser_storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.local_storage().ok()?
+}
+
 impl SaveFile {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self(path.into())
@@ -28,8 +37,16 @@ impl SaveFile {
 
     /// A file of a game among the data of the user. `None` if there is no home folder.
     pub fn of_user(game: &str, name: &str) -> Option<Self> {
-        let home = PathBuf::from(std::env::var_os("HOME")?);
-        Some(Self(home.join(DATA_FOLDER).join(game).join(name)))
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = browser_storage()?;
+            Some(Self(PathBuf::from(format!("{game}:{name}"))))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let home = PathBuf::from(std::env::var_os("HOME")?);
+            Some(Self(home.join(DATA_FOLDER).join(game).join(name)))
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -37,44 +54,99 @@ impl SaveFile {
     }
 
     pub fn exists(&self) -> bool {
-        self.0.is_file()
+        #[cfg(target_arch = "wasm32")]
+        {
+            let Some(storage) = browser_storage() else {
+                return false;
+            };
+            storage
+                .get_item(&self.0.to_string_lossy())
+                .ok()
+                .flatten()
+                .is_some()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.0.is_file()
+        }
     }
 
     pub fn write(&self, value: &JsonValue) -> io::Result<()> {
-        if let Some(folder) = self.0.parent() {
-            fs::create_dir_all(folder)?;
+        #[cfg(target_arch = "wasm32")]
+        {
+            let storage = browser_storage()
+                .ok_or_else(|| io::Error::other("window.localStorage unavailable"))?;
+            storage
+                .set_item(&self.0.to_string_lossy(), &value.to_string())
+                .map_err(|_| io::Error::other("localStorage.setItem failed"))
         }
-        let new = self.beside("new");
-        let mut file = File::create(&new)?;
-        file.write_all(value.to_string().as_bytes())?;
-        file.sync_all()?;
-        fs::rename(new, &self.0)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(folder) = self.0.parent() {
+                fs::create_dir_all(folder)?;
+            }
+            let new = self.beside("new");
+            let mut file = File::create(&new)?;
+            file.write_all(value.to_string().as_bytes())?;
+            file.sync_all()?;
+            fs::rename(new, &self.0)
+        }
     }
 
     /// `None` if there is no file. A broken one is set aside.
     pub fn read(&self) -> Option<JsonValue> {
-        let value = match fs::read_to_string(&self.0) {
-            Ok(text) => parse_json(&text).map_err(|err| err.to_string()),
-            Err(err) if err.kind() == ErrorKind::NotFound => return None,
-            Err(err) => Err(err.to_string()),
-        };
-        value.map_err(|err| self.set_aside(&err)).ok()
+        #[cfg(target_arch = "wasm32")]
+        {
+            let storage = browser_storage()?;
+            let text = storage.get_item(&self.0.to_string_lossy()).ok()??;
+            match parse_json(&text) {
+                Ok(val) => Some(val),
+                Err(err) => {
+                    self.set_aside(&err.to_string());
+                    None
+                }
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let value = match fs::read_to_string(&self.0) {
+                Ok(text) => parse_json(&text).map_err(|err| err.to_string()),
+                Err(err) if err.kind() == ErrorKind::NotFound => return None,
+                Err(err) => Err(err.to_string()),
+            };
+            value.map_err(|err| self.set_aside(&err)).ok()
+        }
     }
 
     /// Renames a file that the game cannot use, so that the next one does not overwrite it.
     pub fn set_aside(&self, reason: &str) {
-        let aside = self.beside("bak");
-        match fs::rename(&self.0, &aside) {
-            Ok(()) => warn!(
-                "{}: {reason}; it is now {}",
-                self.0.display(),
-                aside.display()
-            ),
-            Err(err) => warn!("{}: {reason}; it stays there: {err}", self.0.display()),
+        #[cfg(target_arch = "wasm32")]
+        {
+            let key = self.0.to_string_lossy();
+            if let Some(storage) = browser_storage() {
+                if let Ok(Some(old)) = storage.get_item(&key) {
+                    let _ = storage.set_item(&format!("{key}.bak"), &old);
+                }
+                let _ = storage.remove_item(&key);
+            }
+            warn!("{key}: {reason}; moved to {key}.bak");
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let aside = self.beside("bak");
+            match fs::rename(&self.0, &aside) {
+                Ok(()) => warn!(
+                    "{}: {reason}; it is now {}",
+                    self.0.display(),
+                    aside.display()
+                ),
+                Err(err) => warn!("{}: {reason}; it stays there: {err}", self.0.display()),
+            }
         }
     }
 
     /// The same path with one more ending.
+    #[cfg(not(target_arch = "wasm32"))]
     fn beside(&self, ending: &str) -> PathBuf {
         let mut path = self.0.clone().into_os_string();
         path.push(".");

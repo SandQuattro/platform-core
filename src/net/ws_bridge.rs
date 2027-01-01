@@ -534,7 +534,7 @@ impl WsClientBridge {
     /// Starts the client WebSocket bridge in a background thread.
     pub fn connect(url: &str) -> Result<Self, String> {
         let parsed = parse_ws_url(url)?;
-        if parsed.tls && !cfg!(feature = "net_tls") {
+        if parsed.tls && !cfg!(all(feature = "net_tls", not(target_arch = "wasm32"))) {
             return Err("WSS TLS SUPPORT NOT COMPILED (ENABLE net_tls)".to_string());
         }
         let udp = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
@@ -597,7 +597,7 @@ impl Drop for WsClientBridge {
 
 enum ClientTransport {
     Plain(TcpStream),
-    #[cfg(feature = "net_tls")]
+    #[cfg(all(feature = "net_tls", not(target_arch = "wasm32")))]
     Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
 }
 
@@ -605,7 +605,7 @@ impl Read for ClientTransport {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Plain(s) => s.read(buf),
-            #[cfg(feature = "net_tls")]
+            #[cfg(all(feature = "net_tls", not(target_arch = "wasm32")))]
             Self::Tls(s) => s.read(buf),
         }
     }
@@ -615,7 +615,7 @@ impl Write for ClientTransport {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
             Self::Plain(s) => s.write(buf),
-            #[cfg(feature = "net_tls")]
+            #[cfg(all(feature = "net_tls", not(target_arch = "wasm32")))]
             Self::Tls(s) => s.write(buf),
         }
     }
@@ -623,7 +623,7 @@ impl Write for ClientTransport {
     fn flush(&mut self) -> io::Result<()> {
         match self {
             Self::Plain(s) => s.flush(),
-            #[cfg(feature = "net_tls")]
+            #[cfg(all(feature = "net_tls", not(target_arch = "wasm32")))]
             Self::Tls(s) => s.flush(),
         }
     }
@@ -635,7 +635,7 @@ impl ClientTransport {
             Self::Plain(s) => {
                 let _ = s.set_read_timeout(dur);
             }
-            #[cfg(feature = "net_tls")]
+            #[cfg(all(feature = "net_tls", not(target_arch = "wasm32")))]
             Self::Tls(s) => {
                 let _ = s.sock.set_read_timeout(dur);
             }
@@ -656,7 +656,7 @@ fn run_client_bridge(
     let _ = tcp.set_write_timeout(Some(Duration::from_secs(8)));
 
     let mut transport = if url.tls {
-        #[cfg(feature = "net_tls")]
+        #[cfg(all(feature = "net_tls", not(target_arch = "wasm32")))]
         {
             let roots =
                 rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -672,7 +672,7 @@ fn run_client_bridge(
                 .map_err(|e| format!("TLS HANDSHAKE INIT FAILED: {e}"))?;
             ClientTransport::Tls(Box::new(rustls::StreamOwned::new(conn, tcp)))
         }
-        #[cfg(not(feature = "net_tls"))]
+        #[cfg(not(all(feature = "net_tls", not(target_arch = "wasm32"))))]
         {
             return Err("WSS TLS SUPPORT NOT COMPILED".to_string());
         }
