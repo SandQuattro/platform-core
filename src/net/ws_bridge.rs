@@ -20,7 +20,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Default local TCP port for the WebSocket <-> UDP bridge behind Tailscale Funnel.
 pub const DEFAULT_WS_BRIDGE_PORT: u16 = 7778;
@@ -787,8 +787,10 @@ fn find_tailscale_bin() -> Option<&'static str> {
 /// Exposes `http://127.0.0.1:<local_ws_port>` on the public internet via
 /// `tailscale funnel --yes --bg --https=443 --set-path=<path>`.
 ///
-/// Returns the public `wss://<self_dns><path>` URL that friends **without
-/// Tailscale** can paste into Direct Join!
+/// Bounded by a 4-second timeout so calling it never hangs if Funnel is not yet
+/// enabled on the tailnet (in which case the Tailscale CLI prints an admin
+/// activation URL and waits indefinitely). Returns `Err` containing that URL
+/// when activation is required.
 pub fn start_tailscale_funnel(
     local_ws_port: u16,
     path: &str,
@@ -801,7 +803,7 @@ pub fn start_tailscale_funnel(
         format!("/{path}")
     };
     let target = format!("http://127.0.0.1:{local_ws_port}");
-    let out = Command::new(bin)
+    let mut child = Command::new(bin)
         .args([
             "funnel",
             "--yes",
@@ -811,17 +813,53 @@ pub fn start_tailscale_funnel(
             &target,
         ])
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("FUNNEL LAUNCH FAILED: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let msg = stderr
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut finished_status = None;
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                finished_status = Some(status);
+                break;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(50)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("FUNNEL WAIT FAILED: {e}"));
+            }
+        }
+    }
+
+    if finished_status.is_none() {
+        let _ = child.kill();
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("FUNNEL OUTPUT FAILED: {e}"))?;
+
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if !finished_status.is_some_and(|s| s.success()) {
+        if let Some(url) = extract_https_url(&combined) {
+            let _ = super::tailscale::copy_to_clipboard(url);
+            return Err(format!("ENABLE FUNNEL IN BROWSER (URL COPIED): {url}"));
+        }
+        let msg = combined
             .lines()
             .find(|l| !l.trim().is_empty())
             .unwrap_or("ENABLE FUNNEL IN TAILSCALE ADMIN ACL")
             .trim();
         return Err(format!("FUNNEL ERROR: {msg}"));
     }
+
     let dns = self_dns.trim_end_matches('.');
     if dns.is_empty() {
         return Err("TAILSCALE MAGICDNS NAME UNAVAILABLE".to_string());
@@ -829,7 +867,13 @@ pub fn start_tailscale_funnel(
     Ok(format!("wss://{dns}{clean_path}"))
 }
 
+fn extract_https_url(text: &str) -> Option<&str> {
+    text.split_whitespace()
+        .find(|tok| tok.starts_with("https://"))
+}
+
 /// Turns off the Tailscale Funnel path previously published by [`start_tailscale_funnel`].
+/// Spawns in a detached background thread so callers (including `Drop`) never block.
 pub fn stop_tailscale_funnel(path: &str) {
     let Some(bin) = find_tailscale_bin() else {
         return;
@@ -839,16 +883,30 @@ pub fn stop_tailscale_funnel(path: &str) {
     } else {
         format!("/{path}")
     };
-    let _ = Command::new(bin)
-        .args([
-            "funnel",
-            "--yes",
-            "--https=443",
-            &format!("--set-path={clean_path}"),
-            "off",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let _ = thread::spawn(move || {
+        let Ok(mut child) = Command::new(bin)
+            .args([
+                "funnel",
+                "--yes",
+                "--https=443",
+                &format!("--set-path={clean_path}"),
+                "off",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    });
 }
