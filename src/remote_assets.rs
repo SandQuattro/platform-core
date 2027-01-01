@@ -460,7 +460,7 @@ pub fn sync_packs(
             .map_err(|err| format!("read manifest.json: {err}"))?,
         Err(err) => {
             if dest.join(sentinel).exists() {
-                report(&|p| p.status = "Offline — using cached assets".into());
+                report(&|p| p.status = "Offline - using cached assets".into());
                 return Ok(());
             }
             return Err(err);
@@ -778,7 +778,7 @@ fn spawn_setup_ui(mut commands: Commands, spec: Res<AssetSpec>, form: Res<Bootst
 
     // Title & explanation
     commands.spawn(label_bundle(
-        format!("{} — Private Asset Server", spec.display_name),
+        format!("{} - Private Asset Server", spec.display_name),
         24.0,
         Color::srgb(0.92, 0.95, 1.0),
         Vec3::new(left, 148.0, 5.0),
@@ -828,7 +828,7 @@ fn spawn_setup_ui(mut commands: Commands, spec: Res<AssetSpec>, form: Res<Bootst
 
     // Token field
     commands.spawn(label_bundle(
-        "Auth Token (optional — sent as Authorization: Bearer <token>):",
+        "Auth Token (optional - sent as Authorization: Bearer <token>):",
         14.0,
         Color::srgb(0.72, 0.78, 0.88),
         Vec3::new(left, -10.0, 5.0),
@@ -1018,7 +1018,7 @@ fn spawn_download_ui(mut commands: Commands, spec: Res<AssetSpec>) {
         Transform::from_xyz(0.0, 0.0, 2.0),
     ));
     commands.spawn(label_bundle(
-        format!("{} — Downloading Assets", spec.display_name),
+        format!("{} - Downloading Assets", spec.display_name),
         22.0,
         Color::srgb(0.92, 0.95, 1.0),
         Vec3::new(left, 56.0, 5.0),
