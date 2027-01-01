@@ -160,7 +160,7 @@ For full API breakdowns, setup steps, and code examples for every module, see **
 | Module | Plugin / Entry Point | Purpose |
 | :--- | :--- | :--- |
 | [`assets`](docs/COMPONENTS.md#assets) | `PngAssetCache`, `SpriteSheet`, `Canvas`, `BitmapFont` | Synchronous PNG loading with hot-reloadable handles, sprite sheet slicing, RGBA pixel canvases, and bitmap font rendering. |
-| [`remote_assets`](docs/COMPONENTS.md#remote_assets) | `AssetBootstrapPlugin`, `AssetSpec`, `sync_packs` | Portable asset directory discovery and on-demand HTTPS/S3/R2 `.tar.gz` pack downloader with SHA-256 verification and embedded Bevy setup UI (`feature = "remote_assets"`). |
+| [`remote_assets`](docs/COMPONENTS.md#remote_assets) | `AssetBootstrapPlugin`, `AssetSpec`, `sync_packs` | Portable asset directory discovery and on-demand HTTPS/S3/R2 `.tar.gz` pack downloader (4-thread parallel sync, HTTP `Range` resume, exponential-backoff retries, SHA-256 verification, live throughput HUD, and embedded Bevy setup UI; `feature = "remote_assets"`). |
 | [`sound`](docs/COMPONENTS.md#sound) | `PlaySound`, `Hum`, `Hearing`, `MusicFade` | Distance-attenuated one-shot and looping level audio (paused during time freeze, silenced during cutscenes), PCM WAV validation, and background music crossfades. |
 | [`footsteps`](docs/COMPONENTS.md#footsteps) | `SurfaceKind`, `TreadMove`, `VoiceCooldowns`, `probe_wall_beside` | Surface-aware footstep/movement classification, voice cooldown rate-limiting, and solid-tile surface probes. |
 | [`saves`](docs/COMPONENTS.md#saves) | `SaveFile` | Atomic JSON save files in OS user config/data directories that preserve corrupt files by setting them aside. |

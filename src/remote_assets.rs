@@ -6,14 +6,15 @@
 //! `.tar.gz` asset packs. Downloaded packs are SHA-256 verified, safely unpacked
 //! into the user's application cache directory, and reused offline on future runs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::env;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bevy::input::ButtonState;
 use bevy::input::keyboard::{Key, KeyboardInput};
@@ -30,6 +31,10 @@ use crate::saves::SaveFile;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_CONCURRENT_DOWNLOADS: usize = 4;
+const MAX_DOWNLOAD_RETRIES: usize = 5;
+const INITIAL_RETRY_BACKOFF: Duration = Duration::from_millis(500);
+const SPEED_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 const INSTALLED_FILE: &str = ".installed.json";
 const SOURCE_FILE: &str = "asset_source.json";
 
@@ -311,7 +316,7 @@ impl AssetManifest {
     }
 }
 
-/// Live progress reported from the background download thread.
+/// Live progress reported from the background download threads.
 #[derive(Debug, Clone, Default)]
 pub struct SyncProgress {
     pub status: String,
@@ -319,7 +324,24 @@ pub struct SyncProgress {
     pub pack_count: usize,
     pub bytes_done: u64,
     pub bytes_total: u64,
+    pub bytes_per_sec: f64,
     pub finished: Option<Result<(), String>>,
+}
+
+#[derive(Debug)]
+enum HttpError {
+    RangeNotSatisfiable,
+    Retryable(String),
+    Fatal(String),
+}
+
+impl HttpError {
+    fn into_message(self) -> String {
+        match self {
+            Self::RangeNotSatisfiable => "HTTP 416 Range Not Satisfiable".into(),
+            Self::Retryable(msg) | Self::Fatal(msg) => msg,
+        }
+    }
 }
 
 fn http_agent() -> ureq::Agent {
@@ -331,16 +353,66 @@ fn http_agent() -> ureq::Agent {
     config.into()
 }
 
-fn http_get(
+fn http_get_range(
     agent: &ureq::Agent,
     url: &str,
     auth: Option<&(String, String)>,
-) -> Result<ureq::http::Response<ureq::Body>, String> {
+    range_start: u64,
+) -> Result<ureq::http::Response<ureq::Body>, HttpError> {
     let mut req = agent.get(url);
     if let Some((name, value)) = auth {
         req = req.header(name, value);
     }
-    req.call().map_err(|err| format!("GET {url}: {err}"))
+    if range_start > 0 {
+        req = req.header("Range", &format!("bytes={range_start}-"));
+    }
+    req.call().map_err(|err| match err {
+        ureq::Error::StatusCode(416) => HttpError::RangeNotSatisfiable,
+        ureq::Error::StatusCode(code @ (408 | 429 | 500..=599)) => {
+            HttpError::Retryable(format!("GET {url}: HTTP {code}"))
+        }
+        ureq::Error::StatusCode(code) => HttpError::Fatal(format!("GET {url}: HTTP {code}")),
+        other => HttpError::Retryable(format!("GET {url}: {other}")),
+    })
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut file = File::open(path).map_err(|err| format!("open {}: {err}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|err| format!("read {}: {err}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex_lower(&hasher.finalize()))
+}
+
+fn sleep_or_cancel(duration: Duration, cancelled: &AtomicBool) -> bool {
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline {
+        if cancelled.load(Ordering::Acquire) {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        thread::sleep(remaining.min(Duration::from_millis(50)));
+    }
+    cancelled.load(Ordering::Acquire)
+}
+
+fn backoff_delay(base: Duration, attempt: usize) -> Duration {
+    let shift = attempt.min(5) as u32;
+    base.saturating_mul(1u32 << shift)
+}
+
+fn parse_content_range_start(value: &str) -> Option<u64> {
+    let rest = value.trim().strip_prefix("bytes ")?;
+    let (start_str, _) = rest.split_once('-')?;
+    start_str.trim().parse::<u64>().ok()
 }
 
 fn read_installed(dir: &Path) -> BTreeMap<String, String> {
@@ -430,14 +502,38 @@ pub fn unpack_tar_gz(archive_path: &Path, dest: &Path) -> Result<(), String> {
 /// Downloads and verifies all required packs (plus any IDs in `optional_packs`) from
 /// `source` into `dest`, skipping packs already installed with matching SHA-256.
 ///
-/// If the server is unreachable but `dest.join(sentinel)` already exists, succeeds
-/// offline without failing.
+/// Downloads up to 4 packs concurrently with HTTP `Range` resume and automatic retries
+/// on transient network errors. If the server is unreachable but `dest.join(sentinel)`
+/// already exists, succeeds offline without failing.
 pub fn sync_packs(
     source: &AssetSource,
     dest: &Path,
     sentinel: &Path,
     optional_packs: &[String],
     progress: Option<&Arc<Mutex<SyncProgress>>>,
+) -> Result<(), String> {
+    sync_packs_with_options(
+        source,
+        dest,
+        sentinel,
+        optional_packs,
+        progress,
+        MAX_CONCURRENT_DOWNLOADS,
+        MAX_DOWNLOAD_RETRIES,
+        INITIAL_RETRY_BACKOFF,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_packs_with_options(
+    source: &AssetSource,
+    dest: &Path,
+    sentinel: &Path,
+    optional_packs: &[String],
+    progress: Option<&Arc<Mutex<SyncProgress>>>,
+    concurrency: usize,
+    max_retries: usize,
+    initial_backoff: Duration,
 ) -> Result<(), String> {
     let report = |update: &dyn Fn(&mut SyncProgress)| {
         if let Some(shared) = progress
@@ -453,11 +549,19 @@ pub fn sync_packs(
 
     report(&|p| p.status = "Fetching manifest.json...".into());
     let manifest_url = format!("{base_url}/manifest.json");
-    let manifest_text = match http_get(&agent, &manifest_url, auth.as_ref()) {
-        Ok(mut response) => response
-            .body_mut()
-            .read_to_string()
-            .map_err(|err| format!("read manifest.json: {err}"))?,
+    let manifest_retries = if dest.join(sentinel).exists() {
+        0
+    } else {
+        max_retries
+    };
+    let manifest_text = match fetch_manifest_with_retries(
+        &agent,
+        &manifest_url,
+        auth.as_ref(),
+        manifest_retries,
+        initial_backoff,
+    ) {
+        Ok(text) => text,
         Err(err) => {
             if dest.join(sentinel).exists() {
                 report(&|p| p.status = "Offline - using cached assets".into());
@@ -471,7 +575,7 @@ pub fn sync_packs(
     fs::create_dir_all(dest).map_err(|err| format!("create {}: {err}", dest.display()))?;
 
     let mut installed = read_installed(dest);
-    let wanted: Vec<&PackEntry> = manifest
+    let mut wanted: Vec<&PackEntry> = manifest
         .packs
         .iter()
         .filter(|pack| pack.required || optional_packs.iter().any(|id| id == &pack.id))
@@ -484,22 +588,14 @@ pub fn sync_packs(
         }
         // Cache metadata claims installed, but files were removed: re-download required packs.
         installed.clear();
-        return sync_packs_list(
-            &agent,
-            &base_url,
-            auth.as_ref(),
-            dest,
-            &manifest
-                .packs
-                .iter()
-                .filter(|pack| pack.required || optional_packs.iter().any(|id| id == &pack.id))
-                .collect::<Vec<_>>(),
-            &mut installed,
-            progress,
-        );
+        wanted = manifest
+            .packs
+            .iter()
+            .filter(|pack| pack.required || optional_packs.iter().any(|id| id == &pack.id))
+            .collect();
     }
 
-    sync_packs_list(
+    sync_packs_parallel(
         &agent,
         &base_url,
         auth.as_ref(),
@@ -507,6 +603,9 @@ pub fn sync_packs(
         &wanted,
         &mut installed,
         progress,
+        concurrency,
+        max_retries,
+        initial_backoff,
     )?;
 
     if !dest.join(sentinel).exists() {
@@ -518,7 +617,151 @@ pub fn sync_packs(
     Ok(())
 }
 
-fn sync_packs_list(
+fn fetch_manifest_with_retries(
+    agent: &ureq::Agent,
+    url: &str,
+    auth: Option<&(String, String)>,
+    max_retries: usize,
+    initial_backoff: Duration,
+) -> Result<String, String> {
+    let never_cancelled = AtomicBool::new(false);
+    let mut attempt = 0;
+    loop {
+        match http_get_range(agent, url, auth, 0) {
+            Ok(mut response) => match response.body_mut().read_to_string() {
+                Ok(text) => return Ok(text),
+                Err(err) if attempt < max_retries => {
+                    let _ = err;
+                    sleep_or_cancel(backoff_delay(initial_backoff, attempt), &never_cancelled);
+                    attempt += 1;
+                }
+                Err(err) => return Err(format!("read manifest.json: {err}")),
+            },
+            Err(HttpError::Retryable(_)) if attempt < max_retries => {
+                sleep_or_cancel(backoff_delay(initial_backoff, attempt), &never_cancelled);
+                attempt += 1;
+            }
+            Err(err) => return Err(err.into_message()),
+        }
+    }
+}
+
+struct SpeedMeter {
+    last_time: Instant,
+    last_bytes: u64,
+    ema_bps: f64,
+}
+
+impl SpeedMeter {
+    fn new(initial_bytes: u64) -> Self {
+        Self {
+            last_time: Instant::now(),
+            last_bytes: initial_bytes,
+            ema_bps: 0.0,
+        }
+    }
+
+    fn sample(&mut self, current_bytes: u64) -> Option<f64> {
+        let now = Instant::now();
+        let dt = now.saturating_duration_since(self.last_time);
+        if dt < SPEED_SAMPLE_INTERVAL {
+            return None;
+        }
+        let delta = current_bytes.saturating_sub(self.last_bytes) as f64;
+        let instant_bps = delta / dt.as_secs_f64();
+        self.ema_bps = if self.ema_bps <= 0.0 {
+            instant_bps
+        } else {
+            self.ema_bps * 0.65 + instant_bps * 0.35
+        };
+        self.last_time = now;
+        self.last_bytes = current_bytes;
+        Some(self.ema_bps)
+    }
+}
+
+struct SyncShared<'a> {
+    dest: &'a Path,
+    tmp_dir: PathBuf,
+    total_packs: usize,
+    total_bytes: u64,
+    bytes_done: AtomicU64,
+    completed_packs: AtomicUsize,
+    active_downloads: AtomicUsize,
+    cancelled: AtomicBool,
+    speed: Mutex<SpeedMeter>,
+    unpack_lock: Mutex<&'a mut BTreeMap<String, String>>,
+    progress: Option<&'a Arc<Mutex<SyncProgress>>>,
+}
+
+impl<'a> SyncShared<'a> {
+    fn add_bytes(&self, delta: u64) {
+        let total = self.bytes_done.fetch_add(delta, Ordering::Relaxed) + delta;
+        self.publish_progress(total, None);
+    }
+
+    fn sub_bytes(&self, delta: u64) {
+        let mut cur = self.bytes_done.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_sub(delta);
+            match self.bytes_done.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.publish_progress(next, None);
+                    break;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn set_status(&self, status: String) {
+        let done = self.bytes_done.load(Ordering::Relaxed);
+        self.publish_progress(done, Some(status));
+    }
+
+    fn publish_default_status(&self) {
+        let active = self.active_downloads.load(Ordering::Relaxed);
+        let done = self.completed_packs.load(Ordering::Relaxed);
+        let status = if active > 1 {
+            format!(
+                "Downloading ({active} threads, {done}/{} done)...",
+                self.total_packs
+            )
+        } else {
+            format!("Downloading ({done}/{} done)...", self.total_packs)
+        };
+        self.set_status(status);
+    }
+
+    fn publish_progress(&self, raw_bytes_done: u64, status: Option<String>) {
+        let sampled_bps = self
+            .speed
+            .lock()
+            .ok()
+            .and_then(|mut meter| meter.sample(raw_bytes_done));
+        let Some(shared) = self.progress else {
+            return;
+        };
+        if let Ok(mut guard) = shared.lock() {
+            guard.bytes_done = raw_bytes_done.min(self.total_bytes);
+            guard.pack_index = self.completed_packs.load(Ordering::Relaxed);
+            if let Some(bps) = sampled_bps {
+                guard.bytes_per_sec = bps;
+            }
+            if let Some(text) = status {
+                guard.status = text;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_packs_parallel(
     agent: &ureq::Agent,
     base_url: &str,
     auth: Option<&(String, String)>,
@@ -526,84 +769,333 @@ fn sync_packs_list(
     wanted: &[&PackEntry],
     installed: &mut BTreeMap<String, String>,
     progress: Option<&Arc<Mutex<SyncProgress>>>,
+    concurrency: usize,
+    max_retries: usize,
+    initial_backoff: Duration,
 ) -> Result<(), String> {
-    let report = |update: &dyn Fn(&mut SyncProgress)| {
-        if let Some(shared) = progress
-            && let Ok(mut guard) = shared.lock()
-        {
-            update(&mut guard);
-        }
-    };
+    if wanted.is_empty() {
+        return Ok(());
+    }
 
     let tmp_dir = dest.join(".tmp");
     fs::create_dir_all(&tmp_dir).map_err(|err| err.to_string())?;
-    let total_bytes: u64 = wanted.iter().map(|p| p.bytes).sum();
-    let mut cumulative_done: u64 = 0;
 
-    report(&|p| {
-        p.pack_count = wanted.len();
-        p.bytes_total = total_bytes;
-        p.bytes_done = 0;
+    // Largest-pack-first (LPT) scheduling keeps all worker threads balanced.
+    let mut ordered: Vec<&PackEntry> = wanted.to_vec();
+    ordered.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.id.cmp(&b.id)));
+
+    let total_bytes: u64 = ordered.iter().map(|p| p.bytes).sum();
+    let mut initial_partial: u64 = 0;
+    for pack in &ordered {
+        let part = tmp_dir.join(format!("{}.tar.gz.part", pack.id));
+        if let Ok(meta) = fs::metadata(&part) {
+            if meta.len() <= pack.bytes {
+                initial_partial += meta.len();
+            } else {
+                let _ = fs::remove_file(&part);
+            }
+        }
+    }
+
+    if let Some(shared) = progress
+        && let Ok(mut guard) = shared.lock()
+    {
+        guard.pack_count = ordered.len();
+        guard.pack_index = 0;
+        guard.bytes_total = total_bytes;
+        guard.bytes_done = initial_partial.min(total_bytes);
+        guard.bytes_per_sec = 0.0;
+    }
+
+    let queue = Mutex::new(VecDeque::from(ordered));
+    let first_error: Mutex<Option<String>> = Mutex::new(None);
+    let shared = SyncShared {
+        dest,
+        tmp_dir,
+        total_packs: wanted.len(),
+        total_bytes,
+        bytes_done: AtomicU64::new(initial_partial),
+        completed_packs: AtomicUsize::new(0),
+        active_downloads: AtomicUsize::new(0),
+        cancelled: AtomicBool::new(false),
+        speed: Mutex::new(SpeedMeter::new(initial_partial)),
+        unpack_lock: Mutex::new(installed),
+        progress,
+    };
+
+    let worker_count = concurrency.clamp(1, wanted.len());
+    thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                while !shared.cancelled.load(Ordering::Acquire) {
+                    let next_pack = queue.lock().ok().and_then(|mut q| q.pop_front());
+                    let Some(pack) = next_pack else {
+                        break;
+                    };
+                    if let Err(err) = download_and_install_pack(
+                        agent,
+                        base_url,
+                        auth,
+                        pack,
+                        &shared,
+                        max_retries,
+                        initial_backoff,
+                    ) {
+                        shared.cancelled.store(true, Ordering::Release);
+                        if let Ok(mut slot) = first_error.lock()
+                            && slot.is_none()
+                        {
+                            *slot = Some(err);
+                        }
+                        break;
+                    }
+                }
+            });
+        }
     });
 
-    for (index, pack) in wanted.iter().enumerate() {
-        let pack_url = format!("{base_url}/{}", pack.file);
-        let tmp_file = tmp_dir.join(format!("{}.tar.gz.part", pack.id));
-        report(&|p| {
-            p.pack_index = index + 1;
-            p.status = format!(
-                "Downloading {} ({}/{})...",
-                pack.id,
-                index + 1,
-                wanted.len()
-            );
-        });
+    if let Some(err) = first_error.into_inner().ok().flatten() {
+        return Err(err);
+    }
 
-        let mut response = http_get(agent, &pack_url, auth)?;
+    let _ = fs::remove_dir_all(&shared.tmp_dir);
+    Ok(())
+}
+
+fn download_and_install_pack(
+    agent: &ureq::Agent,
+    base_url: &str,
+    auth: Option<&(String, String)>,
+    pack: &PackEntry,
+    shared: &SyncShared<'_>,
+    max_retries: usize,
+    initial_backoff: Duration,
+) -> Result<(), String> {
+    let pack_url = format!("{base_url}/{}", pack.file);
+    let tmp_file = shared.tmp_dir.join(format!("{}.tar.gz.part", pack.id));
+
+    shared.active_downloads.fetch_add(1, Ordering::Relaxed);
+    shared.publish_default_status();
+    let dl_result = download_pack_with_resume(
+        agent,
+        &pack_url,
+        auth,
+        pack,
+        &tmp_file,
+        shared,
+        max_retries,
+        initial_backoff,
+    );
+    shared.active_downloads.fetch_sub(1, Ordering::Relaxed);
+    dl_result?;
+
+    if shared.cancelled.load(Ordering::Acquire) {
+        return Ok(());
+    }
+
+    let mut installed = shared
+        .unpack_lock
+        .lock()
+        .map_err(|_| "unpack lock poisoned".to_owned())?;
+    let done_before = shared.completed_packs.load(Ordering::Relaxed);
+    shared.set_status(format!(
+        "Unpacking {} ({}/{})...",
+        pack.id,
+        done_before + 1,
+        shared.total_packs
+    ));
+    let unpack_result = unpack_tar_gz(&tmp_file, shared.dest);
+    let _ = fs::remove_file(&tmp_file);
+    unpack_result?;
+
+    installed.insert(pack.id.clone(), pack.sha256.clone());
+    write_installed(shared.dest, &installed)?;
+    shared.completed_packs.fetch_add(1, Ordering::Relaxed);
+    shared.publish_default_status();
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_pack_with_resume(
+    agent: &ureq::Agent,
+    pack_url: &str,
+    auth: Option<&(String, String)>,
+    pack: &PackEntry,
+    tmp_file: &Path,
+    shared: &SyncShared<'_>,
+    max_retries: usize,
+    initial_backoff: Duration,
+) -> Result<(), String> {
+    let mut existing = fs::metadata(tmp_file).map(|m| m.len()).unwrap_or(0);
+    let mut resumed_from_prior = existing > 0;
+
+    if existing > pack.bytes {
+        let _ = fs::remove_file(tmp_file);
+        shared.sub_bytes(existing);
+        existing = 0;
+        resumed_from_prior = false;
+    } else if existing == pack.bytes && pack.bytes > 0 {
+        if sha256_file(tmp_file).ok().as_deref() == Some(pack.sha256.as_str()) {
+            return Ok(());
+        }
+        let _ = fs::remove_file(tmp_file);
+        shared.sub_bytes(existing);
+        existing = 0;
+        resumed_from_prior = false;
+    }
+
+    let mut attempt = 0usize;
+    loop {
+        if shared.cancelled.load(Ordering::Acquire) {
+            return Ok(());
+        }
+
+        let response = match http_get_range(agent, pack_url, auth, existing) {
+            Ok(resp) => resp,
+            Err(HttpError::RangeNotSatisfiable) if existing > 0 => {
+                let _ = fs::remove_file(tmp_file);
+                shared.sub_bytes(existing);
+                existing = 0;
+                resumed_from_prior = false;
+                continue;
+            }
+            Err(HttpError::Retryable(err)) if attempt < max_retries => {
+                attempt += 1;
+                shared.set_status(format!("Retrying {} ({attempt}/{max_retries})...", pack.id));
+                if sleep_or_cancel(
+                    backoff_delay(initial_backoff, attempt - 1),
+                    &shared.cancelled,
+                ) {
+                    return Ok(());
+                }
+                let _ = err;
+                continue;
+            }
+            Err(err) => return Err(err.into_message()),
+        };
+
+        let status_code = response.status().as_u16();
+        let append_mode = if existing > 0 && status_code == 206 {
+            let range_ok = response
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range_start)
+                == Some(existing);
+            if range_ok {
+                true
+            } else {
+                let _ = fs::remove_file(tmp_file);
+                shared.sub_bytes(existing);
+                existing = 0;
+                resumed_from_prior = false;
+                continue;
+            }
+        } else {
+            if existing > 0 {
+                // Server returned 200 OK instead of 206: restart this pack cleanly from byte 0.
+                shared.sub_bytes(existing);
+                existing = 0;
+                resumed_from_prior = false;
+            }
+            false
+        };
+
+        let mut out = if append_mode {
+            OpenOptions::new()
+                .append(true)
+                .open(tmp_file)
+                .map_err(|err| err.to_string())?
+        } else {
+            File::create(tmp_file).map_err(|err| err.to_string())?
+        };
+
+        let mut response = response;
         let mut reader = response.body_mut().as_reader();
-        let mut out = File::create(&tmp_file).map_err(|err| err.to_string())?;
-        let mut hasher = Sha256::new();
         let mut buf = [0u8; 64 * 1024];
-        let mut pack_done: u64 = 0;
+        let mut read_error: Option<String> = None;
 
         loop {
-            let n = reader
-                .read(&mut buf)
-                .map_err(|err| format!("download {}: {err}", pack.file))?;
-            if n == 0 {
-                break;
+            if shared.cancelled.load(Ordering::Acquire) {
+                let _ = out.flush();
+                return Ok(());
             }
-            out.write_all(&buf[..n]).map_err(|err| err.to_string())?;
-            hasher.update(&buf[..n]);
-            pack_done += n as u64;
-            let done_now = cumulative_done + pack_done;
-            report(&|p| p.bytes_done = done_now);
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    out.write_all(&buf[..n]).map_err(|err| err.to_string())?;
+                    existing += n as u64;
+                    shared.add_bytes(n as u64);
+                }
+                Err(err) => {
+                    read_error = Some(format!("download {}: {err}", pack.file));
+                    break;
+                }
+            }
         }
         out.flush().map_err(|err| err.to_string())?;
         drop(out);
 
-        let actual_sha = hex_lower(&hasher.finalize());
-        if actual_sha != pack.sha256 {
-            let _ = fs::remove_file(&tmp_file);
+        if let Some(err) = read_error {
+            if attempt < max_retries {
+                attempt += 1;
+                resumed_from_prior = existing > 0;
+                shared.set_status(format!("Resuming {} ({attempt}/{max_retries})...", pack.id));
+                if sleep_or_cancel(
+                    backoff_delay(initial_backoff, attempt - 1),
+                    &shared.cancelled,
+                ) {
+                    return Ok(());
+                }
+                continue;
+            }
+            return Err(err);
+        }
+
+        if existing < pack.bytes {
+            if attempt < max_retries {
+                attempt += 1;
+                resumed_from_prior = existing > 0;
+                shared.set_status(format!("Resuming {} ({attempt}/{max_retries})...", pack.id));
+                if sleep_or_cancel(
+                    backoff_delay(initial_backoff, attempt - 1),
+                    &shared.cancelled,
+                ) {
+                    return Ok(());
+                }
+                continue;
+            }
             return Err(format!(
-                "SHA-256 mismatch for `{}`: expected {}, got {}",
-                pack.file, pack.sha256, actual_sha
+                "download {}: truncated stream ({existing}/{} bytes)",
+                pack.file, pack.bytes
             ));
         }
 
-        report(&|p| p.status = format!("Unpacking {}...", pack.id));
-        let unpack_result = unpack_tar_gz(&tmp_file, dest);
-        let _ = fs::remove_file(&tmp_file);
-        unpack_result?;
+        let actual_sha = sha256_file(tmp_file)?;
+        if actual_sha == pack.sha256 {
+            return Ok(());
+        }
 
-        installed.insert(pack.id.clone(), pack.sha256.clone());
-        write_installed(dest, installed)?;
-        cumulative_done += pack.bytes.max(pack_done);
-        report(&|p| p.bytes_done = cumulative_done.min(total_bytes));
+        let _ = fs::remove_file(tmp_file);
+        shared.sub_bytes(existing);
+        existing = 0;
+
+        if resumed_from_prior && attempt < max_retries {
+            // Prior partial file on disk was corrupt/stale: recover once from byte 0.
+            attempt += 1;
+            resumed_from_prior = false;
+            shared.set_status(format!(
+                "Re-downloading {} ({attempt}/{max_retries})...",
+                pack.id
+            ));
+            continue;
+        }
+
+        return Err(format!(
+            "SHA-256 mismatch for `{}`: expected {}, got {}",
+            pack.file, pack.sha256, actual_sha
+        ));
     }
-
-    let _ = fs::remove_dir_all(&tmp_dir);
-    Ok(())
 }
 
 // --- Bevy Bootstrap Plugin & UI ---
@@ -1108,10 +1600,18 @@ fn poll_download(
             let total_mb = snapshot.bytes_total as f64 / (1024.0 * 1024.0);
             let pct = ((snapshot.bytes_done as f64 / snapshot.bytes_total as f64) * 100.0)
                 .clamp(0.0, 100.0);
-            **text = format!(
-                "{}  ({done_mb:.1} / {total_mb:.1} MB, {pct:.0}%)",
-                snapshot.status
-            );
+            if snapshot.bytes_per_sec >= 1024.0 {
+                let speed_mb = snapshot.bytes_per_sec / (1024.0 * 1024.0);
+                **text = format!(
+                    "{}  {done_mb:.1}/{total_mb:.1} MB ({pct:.0}%, {speed_mb:.1} MB/s)",
+                    snapshot.status
+                );
+            } else {
+                **text = format!(
+                    "{}  {done_mb:.1}/{total_mb:.1} MB ({pct:.0}%)",
+                    snapshot.status
+                );
+            }
         } else {
             **text = snapshot.status.clone();
         }
@@ -1362,5 +1862,381 @@ mod tests {
                 "bootstrap entity {entity:?} moved off layer 0"
             );
         }
+    }
+
+    fn parse_range_header(req: &str) -> Option<u64> {
+        for line in req.lines() {
+            if let Some((name, val)) = line.split_once(':')
+                && name.trim().eq_ignore_ascii_case("range")
+                && let Some(rest) = val.trim().strip_prefix("bytes=")
+                && let Some((start, _)) = rest.split_once('-')
+            {
+                return start.trim().parse::<u64>().ok();
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn sync_downloads_packs_in_parallel_and_tracks_progress() {
+        let mut routes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut manifest_packs = Vec::new();
+        for i in 0..4 {
+            let payload = vec![b'A' + i as u8; 16 * 1024];
+            let (bytes, sha) = make_tar_gz(&[(&format!("f{i}.bin"), &payload)]);
+            manifest_packs.push(format!(
+                r#"{{"id":"p{i}","file":"p{i}.tar.gz","sha256":"{sha}","bytes":{},"required":true}}"#,
+                bytes.len()
+            ));
+            routes.insert(format!("/p{i}.tar.gz"), bytes);
+        }
+        let manifest = format!(r#"{{"version":1,"packs":[{}]}}"#, manifest_packs.join(","));
+        routes.insert("/manifest.json".into(), manifest.into_bytes());
+
+        let routes = Arc::new(routes);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak_in_flight = Arc::new(AtomicUsize::new(0));
+
+        let stop_bg = stop.clone();
+        let in_flight_bg = in_flight.clone();
+        let peak_bg = peak_in_flight.clone();
+        let routes_bg = routes.clone();
+        let server = thread::spawn(move || {
+            let mut handlers = Vec::new();
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                let routes = routes_bg.clone();
+                let in_flight = in_flight_bg.clone();
+                let peak = peak_bg.clone();
+                handlers.push(thread::spawn(move || {
+                    let mut req_buf = [0u8; 4096];
+                    let n = stream.read(&mut req_buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    if path == "/__stop" {
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                        return;
+                    }
+                    let is_pack = path.ends_with(".tar.gz");
+                    if is_pack {
+                        let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        thread::sleep(Duration::from_millis(80));
+                    }
+                    if let Some(body) = routes.get(path) {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(body);
+                    }
+                    if is_pack {
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }));
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        let dest = temp_dir("parallel");
+        let source = AssetSource {
+            base_url: format!("http://{addr}"),
+            ..default()
+        };
+        let progress = Arc::new(Mutex::new(SyncProgress::default()));
+        sync_packs_with_options(
+            &source,
+            &dest,
+            Path::new("f0.bin"),
+            &[],
+            Some(&progress),
+            4,
+            2,
+            Duration::from_millis(10),
+        )
+        .unwrap();
+
+        stop.store(true, Ordering::Release);
+        let _ = ureq::get(&format!("http://{addr}/__stop")).call();
+        let _ = server.join();
+
+        assert!(
+            peak_in_flight.load(Ordering::SeqCst) >= 2,
+            "expected concurrent downloads, peak was {}",
+            peak_in_flight.load(Ordering::SeqCst)
+        );
+        for i in 0..4 {
+            assert_eq!(
+                fs::read(dest.join(format!("f{i}.bin"))).unwrap().len(),
+                16 * 1024
+            );
+        }
+        let snap = progress.lock().unwrap().clone();
+        assert_eq!(snap.pack_count, 4);
+        assert_eq!(snap.pack_index, 4);
+        assert_eq!(snap.bytes_done, snap.bytes_total);
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn sync_resumes_interrupted_download_with_range_and_retries() {
+        // Use uncompressible pseudo-random bytes so the gzip archive is large enough to split.
+        let mut payload = vec![0u8; 32 * 1024];
+        let mut state: u32 = 0x1234_5678;
+        for b in &mut payload {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = (state >> 24) as u8;
+        }
+        let (pack_bytes, pack_sha) = make_tar_gz(&[("data.bin", &payload)]);
+        let cut = pack_bytes.len() / 2;
+        assert!(cut > 100);
+        let manifest = format!(
+            r#"{{"version":1,"packs":[{{"id":"big","file":"big.tar.gz","sha256":"{pack_sha}","bytes":{},"required":true}}]}}"#,
+            pack_bytes.len()
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pack_attempts = Arc::new(AtomicUsize::new(0));
+        let observed_ranges = Arc::new(Mutex::new(Vec::<Option<u64>>::new()));
+
+        let attempts_bg = pack_attempts.clone();
+        let ranges_bg = observed_ranges.clone();
+        let pack_bg = pack_bytes.clone();
+        let manifest_bg = manifest.into_bytes();
+        let server = thread::spawn(move || {
+            for stream in listener.incoming().take(6) {
+                let Ok(mut stream) = stream else { break };
+                let mut req_buf = [0u8; 4096];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if path == "/__stop" {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                    break;
+                }
+                if path == "/manifest.json" {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        manifest_bg.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&manifest_bg);
+                    continue;
+                }
+                if path == "/big.tar.gz" {
+                    let attempt = attempts_bg.fetch_add(1, Ordering::SeqCst);
+                    let range_start = parse_range_header(&req);
+                    ranges_bg.lock().unwrap().push(range_start);
+                    match attempt {
+                        0 => {
+                            // Send only the first half and drop the connection mid-stream.
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                pack_bg.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes());
+                            let _ = stream.write_all(&pack_bg[..cut]);
+                        }
+                        1 => {
+                            // Transient 503 error on first retry.
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy",
+                            );
+                        }
+                        _ => {
+                            // Serve exact tail via 206 Partial Content.
+                            let start = range_start.unwrap_or(0) as usize;
+                            let tail = &pack_bg[start..];
+                            let end = pack_bg.len() - 1;
+                            let header = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                pack_bg.len(),
+                                tail.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes());
+                            let _ = stream.write_all(tail);
+                        }
+                    }
+                }
+            }
+        });
+
+        let dest = temp_dir("resume_retry");
+        let source = AssetSource {
+            base_url: format!("http://{addr}"),
+            ..default()
+        };
+        sync_packs_with_options(
+            &source,
+            &dest,
+            Path::new("data.bin"),
+            &[],
+            None,
+            2,
+            4,
+            Duration::from_millis(10),
+        )
+        .unwrap();
+
+        let _ = ureq::get(&format!("http://{addr}/__stop")).call();
+        let _ = server.join();
+
+        assert_eq!(pack_attempts.load(Ordering::SeqCst), 3);
+        let ranges = observed_ranges.lock().unwrap().clone();
+        assert_eq!(ranges, vec![None, Some(cut as u64), Some(cut as u64)]);
+        assert_eq!(fs::read(dest.join("data.bin")).unwrap(), payload);
+        assert!(!dest.join(".tmp").exists());
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn sync_recovers_from_corrupt_partial_and_range_fallback() {
+        let (a_bytes, a_sha) = make_tar_gz(&[("a.txt", b"ALPHA_PAYLOAD_0123456789")]);
+        let (b_bytes, b_sha) = make_tar_gz(&[("b.txt", b"BRAVO_PAYLOAD_0123456789")]);
+        let (c_bytes, c_sha) = make_tar_gz(&[("c.txt", b"CHARLIE_PAYLOAD_0123456789")]);
+        let manifest = format!(
+            r#"{{"version":1,"packs":[
+                {{"id":"a","file":"a.tar.gz","sha256":"{a_sha}","bytes":{},"required":true}},
+                {{"id":"b","file":"b.tar.gz","sha256":"{b_sha}","bytes":{},"required":true}},
+                {{"id":"c","file":"c.tar.gz","sha256":"{c_sha}","bytes":{},"required":true}}
+            ]}}"#,
+            a_bytes.len(),
+            b_bytes.len(),
+            c_bytes.len()
+        );
+
+        let dest = temp_dir("corrupt_partial");
+        let tmp = dest.join(".tmp");
+        fs::create_dir_all(&tmp).unwrap();
+        // `a`: corrupt partial file (half size) -> resumed 206 fails SHA-256 -> auto re-downloads from 0.
+        fs::write(tmp.join("a.tar.gz.part"), vec![0xFF; a_bytes.len() / 2]).unwrap();
+        // `b`: valid first half -> server ignores Range and sends 200 OK full body -> truncates cleanly.
+        fs::write(tmp.join("b.tar.gz.part"), &b_bytes[..b_bytes.len() / 2]).unwrap();
+        // `c`: already completely downloaded on disk -> verified locally without any HTTP request!
+        fs::write(tmp.join("c.tar.gz.part"), &c_bytes).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let c_hits = Arc::new(AtomicUsize::new(0));
+        let c_hits_bg = c_hits.clone();
+        let a_bg = a_bytes.clone();
+        let b_bg = b_bytes.clone();
+        let manifest_bg = manifest.into_bytes();
+
+        let server = thread::spawn(move || {
+            for stream in listener.incoming().take(10) {
+                let Ok(mut stream) = stream else { break };
+                let mut req_buf = [0u8; 4096];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if path == "/__stop" {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                    break;
+                }
+                match path {
+                    "/manifest.json" => {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            manifest_bg.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&manifest_bg);
+                    }
+                    "/a.tar.gz" => {
+                        if let Some(start) = parse_range_header(&req) {
+                            let tail = &a_bg[start as usize..];
+                            let header = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                a_bg.len() - 1,
+                                a_bg.len(),
+                                tail.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes());
+                            let _ = stream.write_all(tail);
+                        } else {
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                a_bg.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes());
+                            let _ = stream.write_all(&a_bg);
+                        }
+                    }
+                    "/b.tar.gz" => {
+                        // Deliberately ignore Range header and respond with full 200 OK.
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            b_bg.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&b_bg);
+                    }
+                    "/c.tar.gz" => {
+                        c_hits_bg.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let source = AssetSource {
+            base_url: format!("http://{addr}"),
+            ..default()
+        };
+        sync_packs_with_options(
+            &source,
+            &dest,
+            Path::new("a.txt"),
+            &[],
+            None,
+            1,
+            3,
+            Duration::from_millis(5),
+        )
+        .unwrap();
+
+        let _ = ureq::get(&format!("http://{addr}/__stop")).call();
+        let _ = server.join();
+
+        assert_eq!(c_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            fs::read(dest.join("a.txt")).unwrap(),
+            b"ALPHA_PAYLOAD_0123456789"
+        );
+        assert_eq!(
+            fs::read(dest.join("b.txt")).unwrap(),
+            b"BRAVO_PAYLOAD_0123456789"
+        );
+        assert_eq!(
+            fs::read(dest.join("c.txt")).unwrap(),
+            b"CHARLIE_PAYLOAD_0123456789"
+        );
+        let _ = fs::remove_dir_all(&dest);
     }
 }
