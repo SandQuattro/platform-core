@@ -22,7 +22,7 @@ Games pin an explicit release tag so upstream updates are opt-in:
 ```toml
 [dependencies]
 bevy = { version = "=0.20.1", default-features = false, features = ["2d", "bevy_audio", "wav"] }
-platformer-core = { git = "https://github.com/SandQuattro/platform-core", tag = "v0.29.0" }
+platformer-core = { git = "https://github.com/SandQuattro/platform-core", tag = "v0.30.0" }
 ```
 
 To test local changes in a game before cutting a new tag, add a temporary patch (do not commit it):
@@ -42,7 +42,7 @@ platformer-core = { path = "../platformer-core" }
 To disable optional features (for a minimal offline build):
 
 ```toml
-platformer-core = { git = "https://github.com/SandQuattro/platform-core", tag = "v0.29.0", default-features = false }
+platformer-core = { git = "https://github.com/SandQuattro/platform-core", tag = "v0.30.0", default-features = false }
 ```
 
 ### 3. Wire plugins into Bevy
@@ -104,10 +104,12 @@ For full API breakdowns, setup steps, and code examples for every module, see **
 | Module | Plugin / Entry Point | Purpose |
 | :--- | :--- | :--- |
 | [`tilemap`](docs/COMPONENTS.md#tilemap) | `TileMap`, `WorldMap`, `raycast` | Editor-independent Y-up pixel tile grid (`Solid`, `OneWay`, `Ladder`, `Hazard`), visual tile spawning, and tile raycasting. |
+| [`autotile`](docs/COMPONENTS.md#autotile) | `surrounds_mask`, `cardinal_fallback`, `neighborhood_3x3` | 8-neighbor (`256-mask`) and 4-neighbor autotiling bitmasks plus 3×3 dirty neighborhood iteration. |
 | [`ldtk`](docs/COMPONENTS.md#ldtk) | `load_ldtk`, `LdtkMapping` | LDtk v1.5.3 (`.ldtk`) single-world map loader producing a `WorldMap`. |
 | [`tiled`](docs/COMPONENTS.md#tiled) | `load_tiled`, `TiledMapping` | Tiled JSON (`.tmj` / `.json`) finite orthogonal map loader with embedded or external tilesets. |
 | [`physics`](docs/COMPONENTS.md#physics) | `PlatformerBody`, `PhysicsConfig`, `Motion` | Deterministic 60 Hz swept AABB tile physics with frame interpolation, ledge grab/climb, ladders, moving/one-way decks, crouch, and roll. |
 | [`destruct`](docs/COMPONENTS.md#destruct) | `Blast`, `Pictures`, `Steel`, `Torn` | Destructible 2D pixel-and-tile worlds: blast holes in both `TileMap` and RGBA layers, steel masks, detached island collapse, pixel chips, and RLE save/load. |
+| [`fire`](docs/COMPONENTS.md#fire) | `FireGrid`, `BlockFire`, `FireConfig`, `radial_ray_blocks` | Tile-based block fire propagation, burn timers, neighbor spread, and cardinal/radial ignition rays. |
 | [`pathing`](docs/COMPONENTS.md#pathing) | `find_path`, `PathAgent`, `PathGrid` | 2D platformer grid A* pathfinding and waypoint steering (walking, jumping, ledge drops, ladders, wall climbing, ceiling crawling). |
 | [`hearing`](docs/COMPONENTS.md#hearing) | `Doubts`, `Doubt`, `is_behind`, `side_of` | Stealth/suspicious AI sound-reaction queue (pause, question bubble, turn toward sound, sight scan, investigate grid cell). |
 
@@ -119,6 +121,7 @@ For full API breakdowns, setup steps, and code examples for every module, see **
 | [`rope`](docs/COMPONENTS.md#rope) | `Rope`, `RopeClimber` | Verlet rope chains pinned to world anchors that swing, carry climbing bodies, and can be cut segment-by-segment. |
 | [`bridge`](docs/COMPONENTS.md#bridge) | `Bridge`, `Deck` | Rope-supported bridges stamping solid decks onto `TileMap` that collapse unsupported spans when ropes or posts break. |
 | [`chains`](docs/COMPONENTS.md#chains) | `Bouncy`, `ChainLink`, `ChainLinkState`, `step_chain_collapse` | Vertical hanging chains with damped step-on bounce physics, weak-link selection, and cascading top-to-bottom collapse. |
+| [`zipline`](docs/COMPONENTS.md#zipline) | `ZiplineCable`, `ZiplineRider`, `ZiplineDetach`, `cable_y_at` | Zipline cable catch, gravity sliding, hand-over-hand climbing, dynamic sag/bending, and detach velocity impulses. |
 | [`cutscene`](docs/COMPONENTS.md#cutscene) | `CutsceneLibrary`, `CutsceneDirector`, `PlayCutsceneEvent` | Data-driven letterboxed `.cutscene.json` playback with image layers, vector polygons, frame films, dialogue, fades, and SFX cues. |
 | [`curve`](docs/COMPONENTS.md#curve) | `Keyframe`, `Easing`, `sample_eased_curve` | Linear and eased keyframe curve evaluation (`Linear`, `EaseIn`, `EaseOut`, `EaseInOut`, `Step`). |
 
@@ -142,6 +145,7 @@ For full API breakdowns, setup steps, and code examples for every module, see **
 | [`particles`](docs/COMPONENTS.md#particles) | `Debris`, `Liquid`, `LiquidDrop`, `Stain`, `Drip` | Bouncing debris, torn bleeding parts, liquid droplets that splash and stain tiles, and dripping wet ceilings. |
 | [`air`](docs/COMPONENTS.md#air) | `AirPlugin`, `AirConfig`, `AirShedder` | Camera-wrapping ambient dust/pollen motes and tumbling drifters shed from foliage. |
 | [`rain`](docs/COMPONENTS.md#rain) | `RainVeil`, `RainShower`, `sync_rain_showers` | Layered 2D velocity-stretched rain streaks rendered as dynamic meshes that collide with roofs and floors. |
+| [`weather`](docs/COMPONENTS.md#weather) | `Shift`, `ScreenFlash`, `LightningStorm`, `TimeSlowBlend`, `step_glow` | Weather transition helpers: value crossfades, full-screen flash decay, thunderstorm lightning cadence, bloom smoothing, and slow-mo LUT blend. |
 | [`distortion`](docs/COMPONENTS.md#distortion) | `DistortionRenderPlugin`, `DistortionWaves` | Fullscreen radial space-warp shockwave and inward-pinch lensing post-process pass (up to 4 concurrent waves). |
 | [`heat_haze`](docs/COMPONENTS.md#heat_haze) | `HeatHazeRenderPlugin`, `Haze`, `HeatHazeNoise` | Fullscreen shimmering heat-haze distortion above fires, vents, or lava (up to 8 world-space emitters). |
 | [`grade`](docs/COMPONENTS.md#grade) | `GradeRenderPlugin`, `Grade`, `GradeTables` | Fullscreen 3D-LUT color grading and lighting-tint post-process pass with smooth LUT blending. |

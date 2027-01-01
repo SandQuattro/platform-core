@@ -7,10 +7,12 @@ This guide documents every module, plugin, resource, and component in `platforme
 1. [Core Plugin & System Sets](#core-plugin--system-sets)
 2. [World, Maps & Physics](#world-maps--physics)
    - [`tilemap`](#tilemap)
+   - [`autotile`](#autotile)
    - [`ldtk`](#ldtk)
    - [`tiled`](#tiled)
    - [`physics`](#physics)
    - [`destruct`](#destruct)
+   - [`fire`](#fire)
    - [`pathing`](#pathing)
    - [`hearing`](#hearing)
 3. [Gameplay Mechanics & Narrative](#gameplay-mechanics--narrative)
@@ -18,6 +20,7 @@ This guide documents every module, plugin, resource, and component in `platforme
    - [`rope`](#rope)
    - [`bridge`](#bridge)
    - [`chains`](#chains)
+   - [`zipline`](#zipline)
    - [`cutscene`](#cutscene)
    - [`curve`](#curve)
 4. [Input, Local Co-op & Online Multiplayer](#input-local-co-op--online-multiplayer)
@@ -33,6 +36,7 @@ This guide documents every module, plugin, resource, and component in `platforme
    - [`particles`](#particles)
    - [`air`](#air)
    - [`rain`](#rain)
+   - [`weather`](#weather)
    - [`distortion`](#distortion)
    - [`heat_haze`](#heat_haze)
    - [`grade`](#grade)
@@ -96,6 +100,13 @@ let visible = is_clear(&map, Vec2::new(24.0, 24.0), Vec2::new(160.0, 24.0));
 let hit = raycast(&map, Vec2::new(24.0, 64.0), Vec2::NEG_Y, 128.0);
 ```
 
+### `autotile`
+
+8-neighbor (`256-mask`) and 4-neighbor autotiling bitmasks and 3×3 neighborhood iteration for tile grids.
+
+- **Key constants & helpers:** `BIT_N`, `BIT_S`, `BIT_W`, `BIT_E`, `BIT_NW`, `BIT_SW`, `BIT_NE`, `BIT_SE`, `CARDINAL_MASK`, `CORNER_MASK`, `FULL_MASK`, `NEIGHBORS_8`, `surrounds_mask(x, y, matches)`, `cardinal_fallback(mask)`, `open_sides(mask)`, `neighborhood_3x3(x, y, width, height)`.
+- **Usage:** Call `surrounds_mask` to select autotile sprites from a 256-mask tileset (falling back to `cardinal_fallback(mask)` for sparse sets) and iterate `neighborhood_3x3` to refresh only adjacent tiles when a block is carved or placed.
+
 ### `ldtk`
 
 LDtk v1.5.3 (`.ldtk`) single-world project loader producing a `WorldMap`.
@@ -152,6 +163,13 @@ Destructible 2D pixel-and-tile worlds that punch irregular blast holes simultane
   - `Decks`: floor regions preserved or broken alongside tiles.
   - `Pictures` & `Scene`: holds the 3 RGBA art layers and punches holes via `Pictures::tear(...)`, returning `Torn` (broken chips, freed islands, updated pixels).
 - **Usage:** Build `Pictures` from your level's foreground/midground/edge images, create a `Blast::from_hit(...)` on explosion impact, call `blast.break_cells(&mut tilemap, &steel)` to update physics collision, and call `pictures.tear(...)` to carve pixels and spawn falling debris chips.
+
+### `fire`
+
+Tile-based block fire propagation, burn timers, and cardinal/radial ignition raycasting.
+
+- **Key types & helpers:** `FireGrid`, `BlockFire` (`tick(dt, &cfg)`, `bursts_past(burn_point)`), `FireConfig`, `FireTick`, `FireCell`, `ray_first_block`, `cardinal_blocks_beside`, `radial_ray_blocks`.
+- **Usage:** Store `FireGrid` alongside your terrain grid, call `light_initial` / `apply_burn` / `apply_force_burn` when blocks ignite, and advance each active cell with `BlockFire::tick` to emit ground blazes, flame puffs, and neighbor spread.
 
 ### `pathing`
 
@@ -232,6 +250,13 @@ Vertical hanging chains with damped bounce physics and cascading top-to-bottom l
   - `Bouncy`: damped spring vertical bounce + step-on strain counter (`trigger() -> Option<u32>`, `lift(dt) -> f32`, `steps()`).
   - `ChainLink`, `ChainLinkState`, `pick_weak_link(len, seed)`, `chain_link_y(base_y, lift, index, count)`, `step_chain_collapse(&mut links, dt, delay)`.
 - **Usage:** Track hanging links in `Vec<ChainLinkState>`, call `bouncy.trigger()` when a body steps on the hanging platform, apply `chain_link_y` using `bouncy.lift(dt)`, and despawn entities returned by `step_chain_collapse` when links snap.
+
+### `zipline`
+
+Zipline cable physics: catching a cable from above, sliding under gravity, hand-over-hand climbing, dynamic sag/bending, and detach velocity impulses.
+
+- **Key types & helpers:** `ZiplineCable` (`between`, `way`, `length`, `is_level`, `part`, `catches`, `bend_points`), `ZiplineRider` (`attach`, `is_back`, `climbs`, `height`, `step`, `detach_impulse`), `ZiplineDetach`, `cable_y_at`.
+- **Usage:** Check `cable.catches(feet, vel, dt)` while airborne to construct a `ZiplineRider`, advance it every frame with `rider.step(move_x, fire_held, feet.y, dt)`, and apply `rider.detach_impulse(...)` on jump or cable end.
 
 ### `cutscene`
 
@@ -391,6 +416,13 @@ Layered 2D rain rendered as velocity-stretched, vertex-colored meshes that fade 
 
 - **Key types:** `RainVeil` (static layer descriptor: speed, angle, density, colors), `RainShower` (`RainShower::new(&VEIL)`, `step_on_tilemap`, `step_with`, `mesh()`), `sync_rain_showers`.
 - **Usage:** Spawn one or more `RainShower` entities with `Mesh2d` and `ColorMaterial`, and schedule `sync_rain_showers` (or call `step_on_tilemap` + update the mesh asset) each frame.
+
+### `weather`
+
+Generic weather transition primitives linking rain, color grading, bloom, lightning storms, and slow-motion effects.
+
+- **Key types & helpers:** `Shift<T>` (`still`, `at`), `ScreenFlash<T>` (`new`, `step`), `LightningStorm` (`step`, `is_lit`), `TimeSlowBlend` (`step`), `move_toward`, `step_glow`, `hot_flash_strength`.
+- **Usage:** Drive smooth sky/rain transitions with `Shift`, trigger explosion or lightning flashes with `ScreenFlash`, advance thunderstorm cadence with `LightningStorm::step(dt)`, and smoothly slew `Glow` parameters via `step_glow`.
 
 ### `distortion`
 

@@ -20,6 +20,7 @@
 
 pub mod air;
 pub mod assets;
+pub mod autotile;
 pub mod bridge;
 pub mod camera;
 pub mod capture;
@@ -29,6 +30,7 @@ pub mod curve;
 pub mod cutscene;
 pub mod destruct;
 pub mod distortion;
+pub mod fire;
 pub mod force_field;
 pub mod glow;
 pub mod grade;
@@ -55,7 +57,9 @@ pub mod sound;
 pub mod sway;
 pub mod tiled;
 pub mod tilemap;
+pub mod weather;
 pub mod window;
+pub mod zipline;
 
 use bevy::prelude::*;
 
