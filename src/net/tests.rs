@@ -323,3 +323,159 @@ fn unicast_lan_probe_discovers_host_over_non_broadcast_transport() {
         "Unicast LanProbe should discover Host over non-broadcast transport"
     );
 }
+
+#[test]
+fn ws_rfc6455_accept_and_url_parser_work() {
+    // Official RFC 6455 Section 1.3 handshake test vector.
+    assert_eq!(
+        ws_bridge::compute_ws_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    );
+    assert!(is_ws_url("wss://mac.tail123.ts.net/broforce"));
+    assert!(is_ws_url("https://mac.tail123.ts.net/broforce"));
+    assert!(is_ws_url("ws://127.0.0.1:7778"));
+    assert!(!is_ws_url("100.88.12.34:7777"));
+
+    let u1 = parse_ws_url("wss://mac.tail123.ts.net/broforce").unwrap();
+    assert!(u1.tls);
+    assert_eq!(u1.host, "mac.tail123.ts.net");
+    assert_eq!(u1.port, 443);
+    assert_eq!(u1.path, "/broforce");
+
+    let u2 = parse_ws_url("https://mac.tail123.ts.net").unwrap();
+    assert!(u2.tls);
+    assert_eq!(u2.port, 443);
+    assert_eq!(u2.path, "/");
+
+    let u3 = parse_ws_url("ws://127.0.0.1:7778/ws").unwrap();
+    assert!(!u3.tls);
+    assert_eq!(u3.host, "127.0.0.1");
+    assert_eq!(u3.port, 7778);
+    assert_eq!(u3.path, "/ws");
+}
+
+#[test]
+fn ws_bridge_connects_udp_client_to_udp_host_with_reliable_and_unreliable() {
+    let mut host = UdpNetPeer::host(0, "FUNNEL ROOM", "HOST").unwrap();
+    let host_udp = SocketAddr::from(([127, 0, 0, 1], host.local_addr().port()));
+
+    let host_bridge = WsHostBridge::start(0, host_udp).expect("start ws host bridge");
+    let ws_url = format!(
+        "ws://127.0.0.1:{}/broforce",
+        host_bridge.local_addr().port()
+    );
+    let client_bridge = WsClientBridge::connect(&ws_url).expect("start ws client bridge");
+
+    let mut client = UdpNetPeer::connect(client_bridge.local_addr(), "FRIEND").unwrap();
+
+    // 1. Handshake through WS bridge (Client UDP -> WsClientBridge -> WS -> WsHostBridge -> Host UDP).
+    let mut now = 0.0;
+    let mut host_peer = None;
+    for _ in 0..80 {
+        now += 0.05;
+        let _ = client.poll(now);
+        for ev in host.poll(now) {
+            if let NetEvent::PeerConnected { peer, .. } = ev {
+                host_peer = Some(peer);
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+        let _ = client.poll(now);
+        if client.is_connected() && host_peer.is_some() {
+            break;
+        }
+    }
+    assert!(
+        client_bridge.is_connected(),
+        "WS bridge should be connected, err={:?}",
+        client_bridge.last_error()
+    );
+    assert!(
+        client.is_connected(),
+        "UdpNetPeer client must handshake through WS bridge"
+    );
+    let remote = host_peer.expect("Host must see connected WS client");
+
+    // 2. Multi-chunk reliable message (3000 bytes) Host -> Client + unreliable Client -> Host.
+    let big_payload: Vec<u8> = (0..3000).map(|i| (i % 251) as u8).collect();
+    host.send_reliable(remote, &big_payload, false, now);
+    client.send_unreliable(PeerId::HOST, b"PING_OVER_WS", false);
+
+    let mut got_big = false;
+    let mut got_small = false;
+    for _ in 0..80 {
+        now += 0.05;
+        for ev in host.poll(now) {
+            if let NetEvent::UnreliableMessage { payload, .. } = ev
+                && payload == b"PING_OVER_WS"
+            {
+                got_small = true;
+            }
+        }
+        for ev in client.poll(now) {
+            if let NetEvent::ReliableMessage { payload, .. } = ev
+                && payload == big_payload
+            {
+                got_big = true;
+            }
+        }
+        if got_big && got_small {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        got_big,
+        "Multi-chunk reliable payload must arrive intact over WS bridge"
+    );
+    assert!(
+        got_small,
+        "Unreliable payload must arrive intact over WS bridge"
+    );
+}
+
+#[test]
+fn udp_relay_server_creates_joins_and_forwards_packets() {
+    use std::net::UdpSocket;
+
+    let mut relay = UdpRelayServer::bind(0).unwrap();
+    let relay_addr = SocketAddr::from(([127, 0, 0, 1], relay.local_addr().port()));
+
+    let host_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    host_sock
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let client_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    client_sock
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+
+    // Host creates room and receives 4-char code.
+    host_sock
+        .send_to(&relay_create_packet(), relay_addr)
+        .unwrap();
+    thread::sleep(Duration::from_millis(5));
+    relay.poll(1.0);
+    let mut buf = [0u8; 64];
+    let (n, _) = host_sock.recv_from(&mut buf).unwrap();
+    let code = parse_relay_code_reply(&buf[..n]).expect("host room code");
+    assert_eq!(relay.room_count(), 1);
+
+    // Client joins using code.
+    client_sock
+        .send_to(&relay_join_packet(code), relay_addr)
+        .unwrap();
+    thread::sleep(Duration::from_millis(5));
+    relay.poll(1.1);
+    let (n2, _) = client_sock.recv_from(&mut buf).unwrap();
+    assert_eq!(parse_relay_code_reply(&buf[..n2]), Some(code));
+
+    // Client sends opaque game datagram -> forwarded to Host!
+    client_sock
+        .send_to(&relay_data_packet(b"BROFORCE_RELAY"), relay_addr)
+        .unwrap();
+    thread::sleep(Duration::from_millis(5));
+    relay.poll(1.2);
+    let (n3, _) = host_sock.recv_from(&mut buf).unwrap();
+    assert_eq!(&buf[..n3], b"BROFORCE_RELAY");
+}
