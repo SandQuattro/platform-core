@@ -206,9 +206,9 @@ fn pseudo_random_bytes<const N: usize>() -> [u8; N] {
     out
 }
 
-struct WsFrame {
-    opcode: u8,
-    payload: Vec<u8>,
+pub(crate) struct WsFrame {
+    pub(crate) opcode: u8,
+    pub(crate) payload: Vec<u8>,
 }
 
 fn write_ws_frame<W: Write>(
@@ -300,17 +300,23 @@ fn read_exact_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn read_ws_frame<R: Read>(reader: &mut R) -> io::Result<Option<WsFrame>> {
-    let mut first_opcode = None;
-    let mut acc: Vec<u8> = Vec::new();
+/// Persistent reassembly state across calls to [`read_ws_frame`] so RFC 6455
+/// control frames (`PING`/`PONG`/`CLOSE`) interleaved between fragmented data
+/// frames (`FIN=0` -> `PING` -> `CONTINUATION`) never corrupt the in-flight message.
+#[derive(Default)]
+pub(crate) struct WsFragState {
+    opcode: Option<u8>,
+    buf: Vec<u8>,
+}
+
+pub(crate) fn read_ws_frame<R: Read>(
+    reader: &mut R,
+    frag: &mut WsFragState,
+) -> io::Result<Option<WsFrame>> {
     loop {
         let mut head = [0u8; 2];
-        if first_opcode.is_none() {
-            if !read_exact_or_timeout(reader, &mut head)? {
-                return Ok(None);
-            }
-        } else {
-            read_exact_full(reader, &mut head)?;
+        if !read_exact_or_timeout(reader, &mut head)? {
+            return Ok(None);
         }
         let fin = (head[0] & 0x80) != 0;
         let opcode = head[0] & 0x0F;
@@ -325,7 +331,7 @@ fn read_ws_frame<R: Read>(reader: &mut R) -> io::Result<Option<WsFrame>> {
             read_exact_full(reader, &mut ext)?;
             len = u64::from_be_bytes(ext) as usize;
         }
-        if len > MAX_WS_PAYLOAD || acc.len().saturating_add(len) > MAX_WS_PAYLOAD {
+        if len > MAX_WS_PAYLOAD || frag.buf.len().saturating_add(len) > MAX_WS_PAYLOAD {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "ws frame too large",
@@ -347,16 +353,23 @@ fn read_ws_frame<R: Read>(reader: &mut R) -> io::Result<Option<WsFrame>> {
                 *b ^= m[i & 3];
             }
         }
-        // Control frames (PING/PONG/CLOSE, opcode >= 0x8) are never fragmented.
+        // Control frames (PING/PONG/CLOSE, opcode >= 0x8) may interleave inside a
+        // fragmented data message without disturbing `frag`.
         if opcode >= 0x8 {
             return Ok(Some(WsFrame { opcode, payload }));
         }
-        if first_opcode.is_none() {
+        if frag.opcode.is_none() {
+            if opcode == OP_CONTINUATION {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected ws continuation frame",
+                ));
+            }
             if fin {
                 return Ok(Some(WsFrame { opcode, payload }));
             }
-            first_opcode = Some(opcode);
-            acc = payload;
+            frag.opcode = Some(opcode);
+            frag.buf = payload;
         } else {
             if opcode != OP_CONTINUATION {
                 return Err(io::Error::new(
@@ -364,11 +377,13 @@ fn read_ws_frame<R: Read>(reader: &mut R) -> io::Result<Option<WsFrame>> {
                     "expected ws continuation frame",
                 ));
             }
-            acc.extend_from_slice(&payload);
+            frag.buf.extend_from_slice(&payload);
             if fin {
+                let op = frag.opcode.take().unwrap_or(OP_BINARY);
+                let out = std::mem::take(&mut frag.buf);
                 return Ok(Some(WsFrame {
-                    opcode: first_opcode.unwrap_or(OP_BINARY),
-                    payload: acc,
+                    opcode: op,
+                    payload: out,
                 }));
             }
         }
@@ -536,8 +551,9 @@ fn handle_host_ws_client(
     });
 
     // Pump WebSocket client -> UDP (Host UdpNetPeer).
+    let mut frag = WsFragState::default();
     while !stop.load(Ordering::Relaxed) && !done.load(Ordering::Relaxed) {
-        match read_ws_frame(&mut stream) {
+        match read_ws_frame(&mut stream, &mut frag) {
             Ok(Some(frame)) => match frame.opcode {
                 OP_BINARY => {
                     let _ = udp.send(&frame.payload);
@@ -795,6 +811,7 @@ fn run_client_bridge(
 
     let mut peer_udp_addr: Option<SocketAddr> = None;
     let mut udp_buf = [0u8; 2048];
+    let mut frag = WsFragState::default();
     while !stop.load(Ordering::Relaxed) {
         // 1. Drain outbound UDP datagrams from local UdpNetPeer -> WS server.
         loop {
@@ -813,7 +830,7 @@ fn run_client_bridge(
         }
 
         // 2. Poll one inbound WS frame (2 ms read timeout keeps CPU low and latency crisp).
-        match read_ws_frame(&mut transport) {
+        match read_ws_frame(&mut transport, &mut frag) {
             Ok(Some(frame)) => match frame.opcode {
                 OP_BINARY => {
                     if let Some(addr) = peer_udp_addr {

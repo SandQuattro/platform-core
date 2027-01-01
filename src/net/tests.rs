@@ -598,3 +598,36 @@ fn client_handshake_times_out_and_full_room_rejects() {
     }
     assert_eq!(rejected.as_deref(), Some("ROOM FULL"));
 }
+
+#[test]
+fn ws_fragmented_message_preserves_payload_across_interleaved_ping() {
+    use std::io::Cursor;
+
+    // Frame 1: BINARY, FIN=0, payload "HELLO "
+    let mut stream = Vec::new();
+    stream.push(0x02); // FIN=0, OP_BINARY
+    stream.push(6);
+    stream.extend_from_slice(b"HELLO ");
+    // Frame 2: PING, FIN=1, payload "hi"
+    stream.push(0x89); // FIN=1, OP_PING
+    stream.push(2);
+    stream.extend_from_slice(b"hi");
+    // Frame 3: CONTINUATION, FIN=1, payload "BRO"
+    stream.push(0x80); // FIN=1, OP_CONTINUATION
+    stream.push(3);
+    stream.extend_from_slice(b"BRO");
+
+    let mut cursor = Cursor::new(stream);
+    let mut frag = ws_bridge::WsFragState::default();
+    let f1 = ws_bridge::read_ws_frame(&mut cursor, &mut frag)
+        .unwrap()
+        .unwrap();
+    assert_eq!(f1.opcode, 0x9); // Interleaved PING returned immediately.
+    assert_eq!(f1.payload, b"hi");
+
+    let f2 = ws_bridge::read_ws_frame(&mut cursor, &mut frag)
+        .unwrap()
+        .unwrap();
+    assert_eq!(f2.opcode, 0x2); // Reassembled BINARY message intact!
+    assert_eq!(f2.payload, b"HELLO BRO");
+}

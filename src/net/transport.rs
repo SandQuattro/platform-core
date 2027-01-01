@@ -529,10 +529,34 @@ impl UdpNetPeer {
                 let _ = self.socket.send_to(&pending.frame_bytes, pending.to);
             }
         }
-        // Drop orphaned reliable entries for peers that are no longer connected.
+        // Drop orphaned reliable entries for disconnected peers, and disconnect any
+        // peer whose reliable delivery exhausted its retry budget (prevents permanent
+        // FIFO head-of-line deadlock while Ping/Pong keeps the link alive).
         let active_addrs: HashSet<SocketAddr> = self.peers_by_id.values().map(|p| p.addr).collect();
-        self.pending_reliable
-            .retain(|(addr, _, _), p| active_addrs.contains(addr) && p.attempts < 100);
+        let mut failed_addrs: Vec<SocketAddr> = Vec::new();
+        self.pending_reliable.retain(|(addr, _, _), p| {
+            if !active_addrs.contains(addr) {
+                return false;
+            }
+            if p.attempts >= 100 {
+                failed_addrs.push(*addr);
+                return false;
+            }
+            true
+        });
+        for addr in failed_addrs {
+            if let Some(pid) = self.addr_to_peer.remove(&addr) {
+                self.peers_by_id.remove(&pid);
+                if self.role == NetRole::Client && pid == PeerId::HOST {
+                    self.client_connected = false;
+                    self.host_addr = None;
+                }
+                events.push(NetEvent::PeerDisconnected {
+                    peer: pid,
+                    reason: "reliable delivery failed".to_string(),
+                });
+            }
+        }
 
         // 6. Send periodic pings and check peer timeouts.
         let mut timed_out = Vec::new();
@@ -839,7 +863,11 @@ impl UdpNetPeer {
                     } else {
                         None
                     };
-                    peer.assemblies.retain(|_, a| now - a.created_at < 10.0);
+                    // Retain pending multi-chunk assemblies for `seq >= rx_next_reliable_seq`
+                    // so ACKed chunks are never evicted while awaiting remaining chunks.
+                    let next_expected = peer.rx_next_reliable_seq;
+                    peer.assemblies
+                        .retain(|&s, a| s >= next_expected || now - a.created_at < 10.0);
                     res
                 };
                 if let Some(item) = completed {
@@ -853,6 +881,18 @@ impl UdpNetPeer {
                             from: pid,
                             session_id: sid,
                             payload,
+                        });
+                    }
+                    if peer.rx_reorder.len() > 512 {
+                        self.addr_to_peer.remove(&sender);
+                        self.peers_by_id.remove(&pid);
+                        if self.role == NetRole::Client && pid == PeerId::HOST {
+                            self.client_connected = false;
+                            self.host_addr = None;
+                        }
+                        events.push(NetEvent::PeerDisconnected {
+                            peer: pid,
+                            reason: "reliable buffer overflow".to_string(),
                         });
                     }
                 }
