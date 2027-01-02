@@ -27,10 +27,10 @@ pub const DEFAULT_WS_BRIDGE_PORT: u16 = 7778;
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const OP_CONTINUATION: u8 = 0x0;
-const OP_BINARY: u8 = 0x2;
-const OP_CLOSE: u8 = 0x8;
-const OP_PING: u8 = 0x9;
-const OP_PONG: u8 = 0xA;
+pub(crate) const OP_BINARY: u8 = 0x2;
+pub(crate) const OP_CLOSE: u8 = 0x8;
+pub(crate) const OP_PING: u8 = 0x9;
+pub(crate) const OP_PONG: u8 = 0xA;
 const MAX_WS_PAYLOAD: usize = 65_536;
 
 /// Parsed WebSocket endpoint URL (`ws://`, `wss://`, `http://`, or `https://`).
@@ -226,7 +226,7 @@ pub(crate) struct WsFrame {
     pub(crate) payload: Vec<u8>,
 }
 
-fn write_ws_frame<W: Write>(
+pub(crate) fn write_ws_frame<W: Write>(
     writer: &mut W,
     opcode: u8,
     payload: &[u8],
@@ -676,7 +676,7 @@ impl Drop for WsClientBridge {
     }
 }
 
-enum ClientTransport {
+pub(crate) enum ClientTransport {
     Plain(TcpStream),
     #[cfg(all(feature = "net_tls", not(target_arch = "wasm32")))]
     Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
@@ -711,7 +711,7 @@ impl Write for ClientTransport {
 }
 
 impl ClientTransport {
-    fn set_read_timeout(&mut self, dur: Option<Duration>) {
+    pub(crate) fn set_read_timeout(&mut self, dur: Option<Duration>) {
         match self {
             Self::Plain(s) => {
                 let _ = s.set_read_timeout(dur);
@@ -724,12 +724,13 @@ impl ClientTransport {
     }
 }
 
-fn run_client_bridge(
-    url: ParsedWsUrl,
-    udp: UdpSocket,
-    connected: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
-) -> Result<(), String> {
+/// Opens a TCP (+ optional `rustls` TLS) RFC 6455 client WebSocket connection,
+/// sending an optional `Authorization: Bearer <token>` header during the upgrade.
+pub(crate) fn open_ws_client_transport(
+    url: &ParsedWsUrl,
+    bearer_token: Option<&str>,
+    stop: &AtomicBool,
+) -> Result<ClientTransport, String> {
     let addrs: Vec<SocketAddr> = (url.host.as_str(), url.port)
         .to_socket_addrs()
         .map_err(|e| format!("WS DNS FAILED ({}:{}): {e}", url.host, url.port))?
@@ -738,7 +739,7 @@ fn run_client_bridge(
     let mut last_err = None;
     for addr in addrs {
         if stop.load(Ordering::Relaxed) {
-            return Ok(());
+            return Err("CANCELLED".to_string());
         }
         match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
             Ok(s) => {
@@ -794,11 +795,16 @@ fn run_client_bridge(
     } else {
         format!("{}:{}", url.host, url.port)
     };
+    let auth_line = match bearer_token.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(tok) => format!("Authorization: Bearer {tok}\r\n"),
+        None => String::new(),
+    };
     let req = format!(
         "GET {} HTTP/1.1\r\n\
          Host: {host_header}\r\n\
          Upgrade: websocket\r\n\
          Connection: Upgrade\r\n\
+         {auth_line}\
          Sec-WebSocket-Key: {key}\r\n\
          Sec-WebSocket-Version: 13\r\n\r\n",
         url.path
@@ -812,6 +818,15 @@ fn run_client_bridge(
         read_http_headers(&mut transport).map_err(|e| format!("WS HANDSHAKE READ FAILED: {e}"))?;
     let first_line = resp.lines().next().unwrap_or("");
     if !first_line.contains(" 101 ") {
+        if first_line.contains(" 401 ") {
+            return Err("RELAY UNAUTHORIZED (CHECK BROFORCE_ASSETS_TOKEN)".to_string());
+        }
+        if first_line.contains(" 404 ") {
+            return Err("ROOM NOT FOUND".to_string());
+        }
+        if first_line.contains(" 409 ") {
+            return Err("ROOM FULL OR CODE IN USE".to_string());
+        }
         return Err(format!("WS UPGRADE REJECTED: {first_line}"));
     }
     let Some(accept) = find_header(&resp, "Sec-WebSocket-Accept") else {
@@ -820,6 +835,17 @@ fn run_client_bridge(
     if accept != expected_accept {
         return Err("WS ACCEPT MISMATCH".to_string());
     }
+
+    Ok(transport)
+}
+
+fn run_client_bridge(
+    url: ParsedWsUrl,
+    udp: UdpSocket,
+    connected: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let mut transport = open_ws_client_transport(&url, None, &stop)?;
 
     connected.store(true, Ordering::Relaxed);
     transport.set_read_timeout(Some(Duration::from_millis(2)));

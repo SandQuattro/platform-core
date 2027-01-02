@@ -643,3 +643,224 @@ fn parsed_ws_url_normalizes_scheme_host_and_preserves_path_case() {
     let c = parse_ws_url("wss://example.ts.net:443/broforce").unwrap();
     assert_eq!(c.to_ws_url(), "wss://example.ts.net/broforce");
 }
+
+#[test]
+fn cloud_room_code_generate_validate_and_url_builder() {
+    for seed in 0..64u64 {
+        let code = generate_cloud_room_code(seed.wrapping_mul(0x517C_C1B7_2722_0A95));
+        assert_eq!(code.len(), CLOUD_CODE_LEN);
+        assert!(is_cloud_room_code(&code), "generated invalid code: {code}");
+        assert!(!code.contains(['0', 'O', '1', 'I']));
+    }
+    assert_eq!(normalize_cloud_room_code(" k7q2 "), Some("K7Q2".into()));
+    assert!(!is_cloud_room_code("K7Q2-ABCD"));
+    assert!(!is_cloud_room_code("O01I"));
+    assert!(!is_cloud_room_code("127.0.0.1"));
+
+    let host_url = build_cloud_relay_url("https://example.workers.dev/play/relay/", "k7q2", true)
+        .expect("build host url");
+    assert_eq!(
+        host_url,
+        "wss://example.workers.dev/play/relay/K7Q2?role=host"
+    );
+    let client_url = build_cloud_relay_url("http://127.0.0.1:8787/relay", "K7Q2", false).unwrap();
+    assert_eq!(client_url, "ws://127.0.0.1:8787/relay/K7Q2?role=client");
+}
+
+#[test]
+fn relay_batch_encode_decode_handles_multi_records_and_truncated_input() {
+    let encoded = encode_relay_batch(&[(1, b"HELLO"), (RELAY_BROADCAST_SLOT, b"WORLD!")]);
+    let decoded = decode_relay_batch(&encoded);
+    assert_eq!(
+        decoded,
+        vec![
+            (1u8, b"HELLO".to_vec()),
+            (RELAY_BROADCAST_SLOT, b"WORLD!".to_vec()),
+        ]
+    );
+    // Truncated trailing record is safely ignored without panicking.
+    let mut bad = encoded.clone();
+    bad.extend_from_slice(&[2, 50, 0, 1, 2]);
+    assert_eq!(decode_relay_batch(&bad), decoded);
+}
+
+#[test]
+fn cloud_relay_host_and_client_roundtrip_over_ws_relay() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock relay");
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+
+    // Minimal 2-peer RFC 6455 relay mirroring Cloudflare `RelayRoom` DO semantics.
+    let server = thread::spawn(move || {
+        fn accept_ws(mut stream: std::net::TcpStream) -> (std::net::TcpStream, bool) {
+            let mut buf = Vec::new();
+            let mut b = [0u8; 1];
+            while !buf.ends_with(b"\r\n\r\n") && buf.len() < 4096 {
+                stream.read_exact(&mut b).unwrap();
+                buf.push(b[0]);
+            }
+            let req = String::from_utf8_lossy(&buf).into_owned();
+            let is_host = req.contains("role=host");
+            assert!(
+                req.contains("Authorization: Bearer TEST_SECRET"),
+                "missing bearer token in upgrade: {req}"
+            );
+            let key = req
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_string())
+                })
+                .unwrap();
+            let accept = ws_bridge::compute_ws_accept(&key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(5)));
+            (stream, is_host)
+        }
+
+        let (s1, h1) = accept_ws(listener.accept().unwrap().0);
+        let (s2, h2) = accept_ws(listener.accept().unwrap().0);
+        assert_ne!(h1, h2);
+        let (host_s, client_s) = if h1 { (s1, s2) } else { (s2, s1) };
+        let host_w = Arc::new(Mutex::new(host_s.try_clone().unwrap()));
+        let client_w = Arc::new(Mutex::new(client_s.try_clone().unwrap()));
+
+        let stop_a = Arc::clone(&stop_srv);
+        let client_w_a = Arc::clone(&client_w);
+        let t_h2c = thread::spawn(move || {
+            let mut r = host_s;
+            let mut frag = ws_bridge::WsFragState::default();
+            while !stop_a.load(Ordering::Relaxed) {
+                if let Ok(Some(f)) = ws_bridge::read_ws_frame(&mut r, &mut frag)
+                    && f.opcode == ws_bridge::OP_BINARY
+                {
+                    let recs = decode_relay_batch(&f.payload);
+                    let fwd: Vec<(u8, &[u8])> = recs
+                        .iter()
+                        .filter(|(s, _)| *s == 1 || *s == RELAY_BROADCAST_SLOT)
+                        .map(|(_, p)| (0u8, p.as_slice()))
+                        .collect();
+                    if !fwd.is_empty() {
+                        let out = encode_relay_batch(&fwd);
+                        let _ = ws_bridge::write_ws_frame(
+                            &mut *client_w_a.lock().unwrap(),
+                            ws_bridge::OP_BINARY,
+                            &out,
+                            false,
+                        );
+                    }
+                }
+            }
+        });
+
+        let mut r = client_s;
+        let mut frag = ws_bridge::WsFragState::default();
+        while !stop_srv.load(Ordering::Relaxed) {
+            if let Ok(Some(f)) = ws_bridge::read_ws_frame(&mut r, &mut frag)
+                && f.opcode == ws_bridge::OP_BINARY
+            {
+                let recs = decode_relay_batch(&f.payload);
+                let fwd: Vec<(u8, &[u8])> = recs.iter().map(|(_, p)| (1u8, p.as_slice())).collect();
+                if !fwd.is_empty() {
+                    let out = encode_relay_batch(&fwd);
+                    let _ = ws_bridge::write_ws_frame(
+                        &mut *host_w.lock().unwrap(),
+                        ws_bridge::OP_BINARY,
+                        &out,
+                        false,
+                    );
+                }
+            }
+        }
+        let _ = t_h2c.join();
+    });
+
+    let base = format!("ws://127.0.0.1:{port}/play/relay");
+    let host_url = build_cloud_relay_url(&base, "K7Q2", true).unwrap();
+    let client_url = build_cloud_relay_url(&base, "K7Q2", false).unwrap();
+
+    let mut host =
+        UdpNetPeer::host_cloud_relay(&host_url, Some("TEST_SECRET"), "CLOUD", "HOSTBRO").unwrap();
+    let mut client =
+        UdpNetPeer::connect_cloud_relay(&client_url, Some("TEST_SECRET"), "CLIBRO").unwrap();
+
+    let mut now = 0.0;
+    let mut remote_peer = None;
+    for _ in 0..100 {
+        now += 0.05;
+        for ev in host.poll(now) {
+            if let NetEvent::PeerConnected { peer, name } = ev {
+                assert_eq!(name, "CLIBRO");
+                remote_peer = Some(peer);
+            }
+        }
+        let _ = client.poll(now);
+        if client.is_connected() && remote_peer.is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let remote = remote_peer.expect("Host must accept cloud relay client");
+    assert!(
+        client.is_connected(),
+        "Client must handshake via cloud relay"
+    );
+
+    // Test batched Host broadcast unreliable + multi-chunk reliable (3000 B) + Client input.
+    let big: Vec<u8> = (0..3000).map(|i| (i % 241) as u8).collect();
+    host.broadcast_unreliable(b"WORLD_TICK_60HZ", false);
+    host.send_reliable(remote, &big, false, now);
+    host.flush();
+    client.send_unreliable(PeerId::HOST, b"CLIENT_INPUT", false);
+    client.flush();
+
+    let (mut got_bcast, mut got_big, mut got_input) = (false, false, false);
+    for _ in 0..100 {
+        now += 0.05;
+        for ev in host.poll(now) {
+            if let NetEvent::UnreliableMessage { payload, .. } = ev
+                && payload == b"CLIENT_INPUT"
+            {
+                got_input = true;
+            }
+        }
+        for ev in client.poll(now) {
+            match ev {
+                NetEvent::UnreliableMessage { payload, .. } if payload == b"WORLD_TICK_60HZ" => {
+                    got_bcast = true;
+                }
+                NetEvent::ReliableMessage { payload, .. } if payload == big => {
+                    got_big = true;
+                }
+                _ => {}
+            }
+        }
+        if got_bcast && got_big && got_input {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        got_bcast,
+        "Host broadcast unreliable must reach cloud client"
+    );
+    assert!(got_big, "Host multi-chunk reliable must reach cloud client");
+    assert!(got_input, "Client unreliable input must reach cloud host");
+
+    stop.store(true, Ordering::Relaxed);
+    host.disconnect();
+    client.disconnect();
+    let _ = server.join();
+}

@@ -9,6 +9,9 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use crate::input::MAX_LOCAL_PLAYERS;
 
+use super::cloud_relay::{
+    RELAY_BROADCAST_SLOT, RelaySocket, addr_to_relay_slot, relay_slot_to_addr,
+};
 use super::interp::PingTracker;
 use super::lobby::{NetRole, PeerId, RoomAnnouncement};
 use super::wire::{Channel, MAX_CHUNK_PAYLOAD, PacketFrame, WireReader, WireWriter};
@@ -80,12 +83,14 @@ struct RemotePeer {
 }
 
 /// Underlying packet socket abstraction: non-blocking UDP on native targets,
-/// native browser `web_sys::WebSocket` on `wasm32`.
+/// native browser `web_sys::WebSocket` on `wasm32`, or cross-platform batched
+/// Cloudflare Durable Object `wss://` relay (`Relay`).
 enum PacketSocket {
     #[cfg(not(target_arch = "wasm32"))]
     Udp(UdpSocket),
     #[cfg(target_arch = "wasm32")]
     WasmWs(super::wasm_ws::WasmWsClient),
+    Relay(RelaySocket),
 }
 
 impl PacketSocket {
@@ -99,6 +104,11 @@ impl PacketSocket {
             Self::WasmWs(ws) => {
                 let _ = addr;
                 ws.send(data);
+            }
+            Self::Relay(relay) => {
+                if let Some(slot) = addr_to_relay_slot(addr) {
+                    relay.queue_frame(slot, data);
+                }
             }
         }
     }
@@ -114,7 +124,18 @@ impl PacketSocket {
                 buf[..n].copy_from_slice(&pkt[..n]);
                 Some((n, ws.peer_addr()))
             }
+            Self::Relay(relay) => relay.recv_frame(buf),
         }
+    }
+
+    fn flush(&self) {
+        if let Self::Relay(relay) = self {
+            relay.flush();
+        }
+    }
+
+    fn is_relay(&self) -> bool {
+        matches!(self, Self::Relay(_))
     }
 
     fn is_ready_for_handshake(&self) -> bool {
@@ -123,6 +144,7 @@ impl PacketSocket {
             Self::Udp(_) => true,
             #[cfg(target_arch = "wasm32")]
             Self::WasmWs(ws) => ws.is_open(),
+            Self::Relay(relay) => relay.is_open(),
         }
     }
 
@@ -132,6 +154,7 @@ impl PacketSocket {
             Self::Udp(_) => None,
             #[cfg(target_arch = "wasm32")]
             Self::WasmWs(ws) => ws.take_closed_reason(),
+            Self::Relay(relay) => relay.take_closed_reason(),
         }
     }
 }
@@ -257,6 +280,78 @@ impl UdpNetPeer {
         }
     }
 
+    /// Hosts a room through a Cloudflare Durable Object `wss://` relay (`?role=host`).
+    /// Works identically on both Desktop (`rustls` + Bearer token) and Browser WASM
+    /// (same-origin `HttpOnly` cookie), allowing Browser <-> Browser and Desktop <-> Browser hosting.
+    pub fn host_cloud_relay(
+        relay_url: &str,
+        bearer_token: Option<&str>,
+        room_name: impl Into<String>,
+        local_name: impl Into<String>,
+    ) -> Result<Self, String> {
+        let relay = RelaySocket::connect(relay_url, bearer_token)?;
+        let local_addr = relay_slot_to_addr(0);
+        Ok(Self {
+            role: NetRole::Host,
+            socket: PacketSocket::Relay(relay),
+            #[cfg(not(target_arch = "wasm32"))]
+            discovery_socket: None,
+            local_addr,
+            my_peer_id: PeerId::HOST,
+            local_name: local_name.into(),
+            session_id: 1,
+            next_seq: 1,
+            peers_by_id: HashMap::new(),
+            addr_to_peer: HashMap::new(),
+            pending_reliable: HashMap::new(),
+            host_addr: None,
+            client_connected: false,
+            hello_started_at: None,
+            last_hello_sent: -10.0,
+            beacon_meta: Some((room_name.into(), "CAMPAIGN".to_string(), 1, false)),
+            last_beacon_sent: -10.0,
+            probe_targets: Vec::new(),
+            last_probe_sent: -10.0,
+            lan_rooms: Vec::new(),
+            recv_buf: vec![0u8; 2048],
+        })
+    }
+
+    /// Joins a room hosted on a Cloudflare Durable Object `wss://` relay (`?role=client`).
+    /// Works identically on Desktop and Browser WASM.
+    pub fn connect_cloud_relay(
+        relay_url: &str,
+        bearer_token: Option<&str>,
+        local_name: impl Into<String>,
+    ) -> Result<Self, String> {
+        let relay = RelaySocket::connect(relay_url, bearer_token)?;
+        let host_addr = relay_slot_to_addr(0);
+        Ok(Self {
+            role: NetRole::Client,
+            socket: PacketSocket::Relay(relay),
+            #[cfg(not(target_arch = "wasm32"))]
+            discovery_socket: None,
+            local_addr: host_addr,
+            my_peer_id: PeerId(0),
+            local_name: local_name.into(),
+            session_id: 0,
+            next_seq: 1,
+            peers_by_id: HashMap::new(),
+            addr_to_peer: HashMap::new(),
+            pending_reliable: HashMap::new(),
+            host_addr: Some(host_addr),
+            client_connected: false,
+            hello_started_at: None,
+            last_hello_sent: -10.0,
+            beacon_meta: None,
+            last_beacon_sent: -10.0,
+            probe_targets: Vec::new(),
+            last_probe_sent: -10.0,
+            lan_rooms: Vec::new(),
+            recv_buf: vec![0u8; 2048],
+        })
+    }
+
     /// Connects as a Client directly over a browser `web_sys::WebSocket` (`wss://` / `ws://`)
     /// on `wasm32`, carrying the exact same binary `PacketFrame` protocol as [`super::WsHostBridge`].
     pub fn connect_ws(url: &str, local_name: impl Into<String>) -> Result<Self, String> {
@@ -358,10 +453,21 @@ impl UdpNetPeer {
 
     pub fn is_connected(&self) -> bool {
         match self.role {
-            NetRole::Host => true,
+            NetRole::Host => self.socket.is_ready_for_handshake(),
             NetRole::Client => self.client_connected,
             NetRole::Offline => false,
         }
+    }
+
+    /// Returns `true` when this peer uses the batched Cloudflare Durable Object relay.
+    pub fn is_cloud_relay(&self) -> bool {
+        self.socket.is_relay()
+    }
+
+    /// Flushes any batched outbound frames on a Cloud Relay peer into a single
+    /// binary WebSocket message (no-op for direct UDP / raw WebSocket peers).
+    pub fn flush(&self) {
+        self.socket.flush();
     }
 
     pub fn session_id(&self) -> u8 {
@@ -439,6 +545,7 @@ impl UdpNetPeer {
         if let Some(addr) = self.host_addr {
             self.socket.send_to(&frame, addr);
         }
+        self.socket.flush();
         self.peers_by_id.clear();
         self.addr_to_peer.clear();
         self.pending_reliable.clear();
@@ -468,6 +575,24 @@ impl UdpNetPeer {
 
     /// Broadcasts an unreliable datagram to all connected remote peers.
     pub fn broadcast_unreliable(&mut self, payload: &[u8], ignore_session: bool) {
+        if payload.len() > MAX_CHUNK_PAYLOAD || self.peers_by_id.is_empty() {
+            return;
+        }
+        if self.socket.is_relay() && self.role == NetRole::Host {
+            let frame = PacketFrame {
+                channel: Channel::Unreliable,
+                session_id: self.session_id,
+                ignore_session,
+                seq: self.alloc_seq(),
+                chunk_idx: 0,
+                chunk_total: 1,
+                payload: payload.to_vec(),
+            }
+            .encode();
+            self.socket
+                .send_to(&frame, relay_slot_to_addr(RELAY_BROADCAST_SLOT));
+            return;
+        }
         let peers = self.connected_peers();
         for p in peers {
             self.send_unreliable(p, payload, ignore_session);
@@ -534,9 +659,9 @@ impl UdpNetPeer {
     pub fn poll(&mut self, now: f64) -> Vec<NetEvent> {
         let mut events = Vec::new();
 
-        // 0. Check for transport-level disconnects (e.g., browser WebSocket error/close).
+        // 0. Check for transport-level disconnects (e.g., browser WebSocket or Cloud Relay close).
         if let Some(reason) = self.socket.take_transport_disconnect() {
-            if self.role == NetRole::Client {
+            if self.role == NetRole::Client || self.role == NetRole::Host {
                 self.client_connected = false;
                 self.host_addr = None;
                 self.hello_started_at = None;
@@ -582,8 +707,9 @@ impl UdpNetPeer {
             }
         }
 
-        // 2. Host LAN discovery broadcast.
+        // 2. Host LAN discovery broadcast (skipped on Cloud Relay hosts).
         if self.role == NetRole::Host
+            && !self.socket.is_relay()
             && now - self.last_beacon_sent >= LAN_BEACON_INTERVAL
             && let Some((ref name, ref mode, count, in_game)) = self.beacon_meta
         {
@@ -744,6 +870,7 @@ impl UdpNetPeer {
             }
         }
 
+        self.socket.flush();
         events
     }
 

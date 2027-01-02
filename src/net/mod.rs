@@ -11,6 +11,7 @@
 //! - Timestamped [`InterpBuffer`] for smooth remote-entity interpolation.
 //! - [`NetLobbyState`] (4-slot host/client roster) and fading [`NetChatLog`].
 
+pub mod cloud_relay;
 pub mod interp;
 pub mod lobby;
 pub mod predict;
@@ -24,6 +25,11 @@ pub mod ws_bridge;
 
 #[cfg(test)]
 mod tests;
+
+pub use cloud_relay::{
+    CLOUD_CODE_LEN, RELAY_BROADCAST_SLOT, build_cloud_relay_url, decode_relay_batch,
+    encode_relay_batch, generate_cloud_room_code, is_cloud_room_code, normalize_cloud_room_code,
+};
 
 pub use interp::{InterpBuffer, NetLerp, PingTracker};
 pub use lobby::{
