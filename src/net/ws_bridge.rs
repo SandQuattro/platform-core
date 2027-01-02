@@ -42,6 +42,21 @@ pub struct ParsedWsUrl {
     pub path: String,
 }
 
+impl ParsedWsUrl {
+    /// Formats as a canonical `ws://` or `wss://` URL (normalizing `http://` and
+    /// `https://`, lowercasing the host, and preserving the case-sensitive path).
+    pub fn to_ws_url(&self) -> String {
+        let scheme = if self.tls { "wss" } else { "ws" };
+        let default_port = if self.tls { 443 } else { 80 };
+        let host = self.host.to_ascii_lowercase();
+        if self.port == default_port {
+            format!("{scheme}://{host}{}", self.path)
+        } else {
+            format!("{scheme}://{host}:{}{}", self.port, self.path)
+        }
+    }
+}
+
 /// Returns `true` if `input` starts with a WebSocket or HTTP(S) URL scheme.
 pub fn is_ws_url(input: &str) -> bool {
     let lower = input.trim().to_ascii_lowercase();

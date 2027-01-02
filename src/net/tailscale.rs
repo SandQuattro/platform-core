@@ -12,8 +12,10 @@
 //!   `XXXX-XXXX-XXXX` for custom ports) carry an 8-bit checksum so typos are
 //!   caught immediately before sending packets.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
+#[cfg(not(target_arch = "wasm32"))]
 use std::process::{Command, Stdio};
 
 use crate::json::{JsonValue, parse_json};
@@ -45,33 +47,40 @@ pub struct TailscaleInfo {
 impl TailscaleInfo {
     /// Queries the local Tailscale CLI (`tailscale status --json`).
     /// Never panics: returns `TailscaleInfo::default()` (`running: false`) if
-    /// Tailscale is not installed, stopped, or logged out.
+    /// Tailscale is not installed, stopped, logged out, or running on `wasm32`.
     pub fn probe() -> Self {
-        let candidates = [
-            "tailscale",
-            "/usr/local/bin/tailscale",
-            "/opt/homebrew/bin/tailscale",
-            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-        ];
-        for bin in candidates {
-            let Ok(out) = Command::new(bin)
-                .args(["status", "--json"])
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
-            else {
-                continue;
-            };
-            if !out.status.success() {
-                continue;
-            }
-            if let Ok(text) = String::from_utf8(out.stdout)
-                && let Ok(info) = Self::parse_status_json(&text)
-            {
-                return info;
-            }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self::default()
         }
-        Self::default()
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let candidates = [
+                "tailscale",
+                "/usr/local/bin/tailscale",
+                "/opt/homebrew/bin/tailscale",
+                "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+            ];
+            for bin in candidates {
+                let Ok(out) = Command::new(bin)
+                    .args(["status", "--json"])
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .output()
+                else {
+                    continue;
+                };
+                if !out.status.success() {
+                    continue;
+                }
+                if let Ok(text) = String::from_utf8(out.stdout)
+                    && let Ok(info) = Self::parse_status_json(&text)
+                {
+                    return info;
+                }
+            }
+            Self::default()
+        }
     }
 
     /// Parses the JSON output of `tailscale status --json`.
@@ -400,63 +409,102 @@ pub fn resolve_connect_addr(input: &str, default_port: u16) -> Result<SocketAddr
         .ok_or_else(|| format!("NO ADDRESS FOR: {trimmed}"))
 }
 
-/// Copies `text` to the OS clipboard (`pbcopy` on macOS, `wl-copy`/`xclip` on Linux).
-pub fn copy_to_clipboard(text: &str) -> bool {
-    let candidates: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
-        &[("pbcopy", &[])]
-    } else {
-        &[("wl-copy", &[]), ("xclip", &["-selection", "clipboard"])]
-    };
-    for &(bin, args) in candidates {
-        let Ok(mut child) = Command::new(bin)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
-            continue;
-        };
-        let wrote = match child.stdin.take() {
-            Some(mut stdin) => stdin.write_all(text.as_bytes()).is_ok(),
-            None => false,
-        };
-        if wrote && child.wait().is_ok_and(|s| s.success()) {
-            return true;
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    false
+#[cfg(target_arch = "wasm32")]
+std::thread_local! {
+    static WASM_PASTE_BUF: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Reads plain UTF-8 text from the OS clipboard (`pbpaste` on macOS, `wl-paste`/`xclip` on Linux).
-pub fn paste_from_clipboard() -> Option<String> {
-    let candidates: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
-        &[("pbpaste", &[])]
-    } else {
-        &[
-            ("wl-paste", &["-n"]),
-            ("xclip", &["-o", "-selection", "clipboard"]),
-        ]
-    };
-    for &(bin, args) in candidates {
-        let Ok(out) = Command::new(bin)
-            .args(args)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-        else {
-            continue;
-        };
-        if out.status.success()
-            && let Ok(text) = String::from_utf8(out.stdout)
-        {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
+/// Feeds text captured from a browser DOM `paste` event into
+/// [`paste_from_clipboard`] on `wasm32` (no-op on native targets).
+pub fn push_wasm_paste(text: &str) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            WASM_PASTE_BUF.with(|buf| {
+                *buf.borrow_mut() = Some(trimmed.to_string());
+            });
         }
     }
-    None
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = text;
+    }
+}
+
+/// Copies `text` to the OS clipboard (`pbcopy` on macOS, `wl-copy`/`xclip` on Linux).
+pub fn copy_to_clipboard(text: &str) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = text;
+        false
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let candidates: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+            &[("pbcopy", &[])]
+        } else {
+            &[("wl-copy", &[]), ("xclip", &["-selection", "clipboard"])]
+        };
+        for &(bin, args) in candidates {
+            let Ok(mut child) = Command::new(bin)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                continue;
+            };
+            let wrote = match child.stdin.take() {
+                Some(mut stdin) => stdin.write_all(text.as_bytes()).is_ok(),
+                None => false,
+            };
+            if wrote && child.wait().is_ok_and(|s| s.success()) {
+                return true;
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        false
+    }
+}
+
+/// Reads plain UTF-8 text from the OS clipboard (`pbpaste` on macOS, `wl-paste`/`xclip` on Linux)
+/// or drains the latest browser DOM `paste` payload pushed via [`push_wasm_paste`] on `wasm32`.
+pub fn paste_from_clipboard() -> Option<String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        WASM_PASTE_BUF.with(|buf| buf.borrow_mut().take())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let candidates: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+            &[("pbpaste", &[])]
+        } else {
+            &[
+                ("wl-paste", &["-n"]),
+                ("xclip", &["-o", "-selection", "clipboard"]),
+            ]
+        };
+        for &(bin, args) in candidates {
+            let Ok(out) = Command::new(bin)
+                .args(args)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+            else {
+                continue;
+            };
+            if out.status.success()
+                && let Ok(text) = String::from_utf8(out.stdout)
+            {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+        None
+    }
 }

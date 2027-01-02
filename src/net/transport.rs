@@ -3,7 +3,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+#[cfg(not(target_arch = "wasm32"))]
+use std::net::UdpSocket;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use crate::input::MAX_LOCAL_PLAYERS;
 
@@ -77,10 +79,69 @@ struct RemotePeer {
     assemblies: HashMap<u32, ChunkAssembly>,
 }
 
-/// Non-blocking UDP Host or Client peer with LAN discovery.
+/// Underlying packet socket abstraction: non-blocking UDP on native targets,
+/// native browser `web_sys::WebSocket` on `wasm32`.
+enum PacketSocket {
+    #[cfg(not(target_arch = "wasm32"))]
+    Udp(UdpSocket),
+    #[cfg(target_arch = "wasm32")]
+    WasmWs(super::wasm_ws::WasmWsClient),
+}
+
+impl PacketSocket {
+    fn send_to(&self, data: &[u8], addr: SocketAddr) {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Udp(sock) => {
+                let _ = sock.send_to(data, addr);
+            }
+            #[cfg(target_arch = "wasm32")]
+            Self::WasmWs(ws) => {
+                let _ = addr;
+                ws.send(data);
+            }
+        }
+    }
+
+    fn recv_from(&self, buf: &mut [u8]) -> Option<(usize, SocketAddr)> {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Udp(sock) => sock.recv_from(buf).ok(),
+            #[cfg(target_arch = "wasm32")]
+            Self::WasmWs(ws) => {
+                let pkt = ws.try_recv()?;
+                let n = pkt.len().min(buf.len());
+                buf[..n].copy_from_slice(&pkt[..n]);
+                Some((n, ws.peer_addr()))
+            }
+        }
+    }
+
+    fn is_ready_for_handshake(&self) -> bool {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Udp(_) => true,
+            #[cfg(target_arch = "wasm32")]
+            Self::WasmWs(ws) => ws.is_open(),
+        }
+    }
+
+    fn take_transport_disconnect(&self) -> Option<String> {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Udp(_) => None,
+            #[cfg(target_arch = "wasm32")]
+            Self::WasmWs(ws) => ws.take_closed_reason(),
+        }
+    }
+}
+
+/// Non-blocking Host or Client peer (UDP on native, browser `WebSocket` on `wasm32`)
+/// with LAN discovery, reliable/unreliable channels, MTU chunking, and RTT tracking.
 pub struct UdpNetPeer {
     role: NetRole,
-    socket: UdpSocket,
+    socket: PacketSocket,
+    #[cfg(not(target_arch = "wasm32"))]
     discovery_socket: Option<UdpSocket>,
     local_addr: SocketAddr,
     my_peer_id: PeerId,
@@ -113,104 +174,174 @@ impl UdpNetPeer {
         room_name: impl Into<String>,
         local_name: impl Into<String>,
     ) -> io::Result<Self> {
-        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
-        let socket = UdpSocket::bind(bind_addr)?;
-        socket.set_nonblocking(true)?;
-        let _ = socket.set_broadcast(true);
-        let local_addr = socket.local_addr()?;
-        Ok(Self {
-            role: NetRole::Host,
-            socket,
-            discovery_socket: None,
-            local_addr,
-            my_peer_id: PeerId::HOST,
-            local_name: local_name.into(),
-            session_id: 1,
-            next_seq: 1,
-            peers_by_id: HashMap::new(),
-            addr_to_peer: HashMap::new(),
-            pending_reliable: HashMap::new(),
-            host_addr: None,
-            client_connected: false,
-            hello_started_at: None,
-            last_hello_sent: -10.0,
-            beacon_meta: Some((room_name.into(), "CAMPAIGN".to_string(), 1, false)),
-            last_beacon_sent: -10.0,
-            probe_targets: Vec::new(),
-            last_probe_sent: -10.0,
-            lan_rooms: Vec::new(),
-            recv_buf: vec![0u8; 2048],
-        })
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (port, room_name.into(), local_name.into());
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "HOSTING REQUIRES DESKTOP BUILD",
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
+            let socket = UdpSocket::bind(bind_addr)?;
+            socket.set_nonblocking(true)?;
+            let _ = socket.set_broadcast(true);
+            let local_addr = socket.local_addr()?;
+            Ok(Self {
+                role: NetRole::Host,
+                socket: PacketSocket::Udp(socket),
+                discovery_socket: None,
+                local_addr,
+                my_peer_id: PeerId::HOST,
+                local_name: local_name.into(),
+                session_id: 1,
+                next_seq: 1,
+                peers_by_id: HashMap::new(),
+                addr_to_peer: HashMap::new(),
+                pending_reliable: HashMap::new(),
+                host_addr: None,
+                client_connected: false,
+                hello_started_at: None,
+                last_hello_sent: -10.0,
+                beacon_meta: Some((room_name.into(), "CAMPAIGN".to_string(), 1, false)),
+                last_beacon_sent: -10.0,
+                probe_targets: Vec::new(),
+                last_probe_sent: -10.0,
+                lan_rooms: Vec::new(),
+                recv_buf: vec![0u8; 2048],
+            })
+        }
     }
 
     /// Connects as a Client to `host_addr` (binds an ephemeral local UDP port).
     pub fn connect(host_addr: SocketAddr, local_name: impl Into<String>) -> io::Result<Self> {
-        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-        let socket = UdpSocket::bind(bind_addr)?;
-        socket.set_nonblocking(true)?;
-        let local_addr = socket.local_addr()?;
-        Ok(Self {
-            role: NetRole::Client,
-            socket,
-            discovery_socket: None,
-            local_addr,
-            my_peer_id: PeerId(0),
-            local_name: local_name.into(),
-            session_id: 0,
-            next_seq: 1,
-            peers_by_id: HashMap::new(),
-            addr_to_peer: HashMap::new(),
-            pending_reliable: HashMap::new(),
-            host_addr: Some(host_addr),
-            client_connected: false,
-            hello_started_at: None,
-            last_hello_sent: -10.0,
-            beacon_meta: None,
-            last_beacon_sent: -10.0,
-            probe_targets: Vec::new(),
-            last_probe_sent: -10.0,
-            lan_rooms: Vec::new(),
-            recv_buf: vec![0u8; 2048],
-        })
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (host_addr, local_name.into());
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "BROWSER REQUIRES WSS:// URL",
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+            let socket = UdpSocket::bind(bind_addr)?;
+            socket.set_nonblocking(true)?;
+            let local_addr = socket.local_addr()?;
+            Ok(Self {
+                role: NetRole::Client,
+                socket: PacketSocket::Udp(socket),
+                discovery_socket: None,
+                local_addr,
+                my_peer_id: PeerId(0),
+                local_name: local_name.into(),
+                session_id: 0,
+                next_seq: 1,
+                peers_by_id: HashMap::new(),
+                addr_to_peer: HashMap::new(),
+                pending_reliable: HashMap::new(),
+                host_addr: Some(host_addr),
+                client_connected: false,
+                hello_started_at: None,
+                last_hello_sent: -10.0,
+                beacon_meta: None,
+                last_beacon_sent: -10.0,
+                probe_targets: Vec::new(),
+                last_probe_sent: -10.0,
+                lan_rooms: Vec::new(),
+                recv_buf: vec![0u8; 2048],
+            })
+        }
+    }
+
+    /// Connects as a Client directly over a browser `web_sys::WebSocket` (`wss://` / `ws://`)
+    /// on `wasm32`, carrying the exact same binary `PacketFrame` protocol as [`super::WsHostBridge`].
+    pub fn connect_ws(url: &str, local_name: impl Into<String>) -> Result<Self, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let ws = super::wasm_ws::WasmWsClient::connect(url)?;
+            let peer_addr = ws.peer_addr();
+            Ok(Self {
+                role: NetRole::Client,
+                socket: PacketSocket::WasmWs(ws),
+                local_addr: peer_addr,
+                my_peer_id: PeerId(0),
+                local_name: local_name.into(),
+                session_id: 0,
+                next_seq: 1,
+                peers_by_id: HashMap::new(),
+                addr_to_peer: HashMap::new(),
+                pending_reliable: HashMap::new(),
+                host_addr: Some(peer_addr),
+                client_connected: false,
+                hello_started_at: None,
+                last_hello_sent: -10.0,
+                beacon_meta: None,
+                last_beacon_sent: -10.0,
+                probe_targets: Vec::new(),
+                last_probe_sent: -10.0,
+                lan_rooms: Vec::new(),
+                recv_buf: vec![0u8; 2048],
+            })
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (url, local_name.into());
+            Err("USE WsClientBridge + UdpNetPeer::connect ON NATIVE".to_string())
+        }
     }
 
     /// Opens a lightweight LAN browser listening for host beacons on `discovery_port`.
     pub fn lan_browser(discovery_port: u16) -> io::Result<Self> {
-        let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))?;
-        socket.set_nonblocking(true)?;
-        let _ = socket.set_broadcast(true);
-        let local_addr = socket.local_addr()?;
-        let discovery_socket = UdpSocket::bind(SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            discovery_port,
-        ))
-        .ok();
-        if let Some(ref ds) = discovery_socket {
-            let _ = ds.set_nonblocking(true);
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = discovery_port;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "LAN SCAN UNAVAILABLE IN BROWSER (USE WSS:// URL)",
+            ))
         }
-        Ok(Self {
-            role: NetRole::Offline,
-            socket,
-            discovery_socket,
-            local_addr,
-            my_peer_id: PeerId(0),
-            local_name: String::new(),
-            session_id: 0,
-            next_seq: 1,
-            peers_by_id: HashMap::new(),
-            addr_to_peer: HashMap::new(),
-            pending_reliable: HashMap::new(),
-            host_addr: None,
-            client_connected: false,
-            hello_started_at: None,
-            last_hello_sent: -10.0,
-            beacon_meta: None,
-            last_beacon_sent: -10.0,
-            probe_targets: Vec::new(),
-            last_probe_sent: -10.0,
-            lan_rooms: Vec::new(),
-            recv_buf: vec![0u8; 2048],
-        })
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))?;
+            socket.set_nonblocking(true)?;
+            let _ = socket.set_broadcast(true);
+            let local_addr = socket.local_addr()?;
+            let discovery_socket = UdpSocket::bind(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                discovery_port,
+            ))
+            .ok();
+            if let Some(ref ds) = discovery_socket {
+                let _ = ds.set_nonblocking(true);
+            }
+            Ok(Self {
+                role: NetRole::Offline,
+                socket: PacketSocket::Udp(socket),
+                discovery_socket,
+                local_addr,
+                my_peer_id: PeerId(0),
+                local_name: String::new(),
+                session_id: 0,
+                next_seq: 1,
+                peers_by_id: HashMap::new(),
+                addr_to_peer: HashMap::new(),
+                pending_reliable: HashMap::new(),
+                host_addr: None,
+                client_connected: false,
+                hello_started_at: None,
+                last_hello_sent: -10.0,
+                beacon_meta: None,
+                last_beacon_sent: -10.0,
+                probe_targets: Vec::new(),
+                last_probe_sent: -10.0,
+                lan_rooms: Vec::new(),
+                recv_buf: vec![0u8; 2048],
+            })
+        }
     }
 
     pub fn role(&self) -> NetRole {
@@ -303,10 +434,10 @@ impl UdpNetPeer {
         }
         .encode();
         for peer in self.peers_by_id.values() {
-            let _ = self.socket.send_to(&frame, peer.addr);
+            self.socket.send_to(&frame, peer.addr);
         }
         if let Some(addr) = self.host_addr {
-            let _ = self.socket.send_to(&frame, addr);
+            self.socket.send_to(&frame, addr);
         }
         self.peers_by_id.clear();
         self.addr_to_peer.clear();
@@ -332,7 +463,7 @@ impl UdpNetPeer {
             payload: payload.to_vec(),
         }
         .encode();
-        let _ = self.socket.send_to(&frame, addr);
+        self.socket.send_to(&frame, addr);
     }
 
     /// Broadcasts an unreliable datagram to all connected remote peers.
@@ -377,7 +508,7 @@ impl UdpNetPeer {
                 payload: chunk.to_vec(),
             }
             .encode();
-            let _ = self.socket.send_to(&frame_bytes, addr);
+            self.socket.send_to(&frame_bytes, addr);
             self.pending_reliable.insert(
                 (addr, seq, idx as u16),
                 PendingReliable {
@@ -398,10 +529,27 @@ impl UdpNetPeer {
         }
     }
 
-    /// Polls incoming UDP packets, drives reliable retransmits, heartbeats,
+    /// Polls incoming packets, drives reliable retransmits, heartbeats,
     /// disconnect timeouts, and LAN beacons.
     pub fn poll(&mut self, now: f64) -> Vec<NetEvent> {
         let mut events = Vec::new();
+
+        // 0. Check for transport-level disconnects (e.g., browser WebSocket error/close).
+        if let Some(reason) = self.socket.take_transport_disconnect() {
+            if self.role == NetRole::Client {
+                self.client_connected = false;
+                self.host_addr = None;
+                self.hello_started_at = None;
+                self.peers_by_id.clear();
+                self.addr_to_peer.clear();
+                self.pending_reliable.clear();
+                events.push(NetEvent::PeerDisconnected {
+                    peer: PeerId::HOST,
+                    reason,
+                });
+            }
+            return events;
+        }
 
         // 1. Client handshake retry while awaiting `Welcome` (with bounded timeout).
         if self.role == NetRole::Client
@@ -416,7 +564,7 @@ impl UdpNetPeer {
                     peer: PeerId::HOST,
                     reason: "connection timed out".to_string(),
                 });
-            } else if now - self.last_hello_sent >= 0.35 {
+            } else if self.socket.is_ready_for_handshake() && now - self.last_hello_sent >= 0.35 {
                 self.last_hello_sent = now;
                 let mut w = WireWriter::with_capacity(32);
                 w.write_str(&self.local_name);
@@ -430,7 +578,7 @@ impl UdpNetPeer {
                     payload: w.into_bytes(),
                 }
                 .encode();
-                let _ = self.socket.send_to(&frame, host_addr);
+                self.socket.send_to(&frame, host_addr);
             }
         }
 
@@ -461,11 +609,11 @@ impl UdpNetPeer {
             }
             .encode();
             let bcast = SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), DEFAULT_DISCOVERY_PORT);
-            let _ = self.socket.send_to(&frame, bcast);
+            self.socket.send_to(&frame, bcast);
             // Also send to loopback so two instances on the same Mac see each other!
             let loop_addr =
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_DISCOVERY_PORT);
-            let _ = self.socket.send_to(&frame, loop_addr);
+            self.socket.send_to(&frame, loop_addr);
         }
 
         // 2b. Browser unicast discovery probes (e.g. Tailscale peers where broadcast is unavailable).
@@ -485,11 +633,12 @@ impl UdpNetPeer {
             }
             .encode();
             for &target in &self.probe_targets {
-                let _ = self.socket.send_to(&probe, target);
+                self.socket.send_to(&probe, target);
             }
         }
 
         // 3. Drain discovery socket (if browsing LAN).
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(ref ds) = self.discovery_socket {
             let mut dbuf = [0u8; 512];
             while let Ok((len, sender)) = ds.recv_from(&mut dbuf) {
@@ -506,13 +655,8 @@ impl UdpNetPeer {
         }
 
         // 4. Drain main gameplay socket.
-        loop {
-            let mut buf = [0u8; 2048];
-            let (len, sender) = match self.socket.recv_from(&mut buf) {
-                Ok(pair) => pair,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => break,
-            };
+        let mut buf = [0u8; 2048];
+        while let Some((len, sender)) = self.socket.recv_from(&mut buf) {
             self.recv_buf.clear();
             self.recv_buf.extend_from_slice(&buf[..len]);
             let Some(frame) = PacketFrame::decode(&self.recv_buf) else {
@@ -526,7 +670,7 @@ impl UdpNetPeer {
             if now - pending.last_sent >= RETRANSMIT_INTERVAL {
                 pending.last_sent = now;
                 pending.attempts = pending.attempts.saturating_add(1);
-                let _ = self.socket.send_to(&pending.frame_bytes, pending.to);
+                self.socket.send_to(&pending.frame_bytes, pending.to);
             }
         }
         // Drop orphaned reliable entries for disconnected peers, and disconnect any
@@ -584,7 +728,7 @@ impl UdpNetPeer {
                     payload: w.into_bytes(),
                 }
                 .encode();
-                let _ = self.socket.send_to(&frame, addr);
+                self.socket.send_to(&frame, addr);
             }
         }
         for pid in timed_out {
@@ -630,7 +774,7 @@ impl UdpNetPeer {
             payload: Vec::new(),
         }
         .encode();
-        let _ = self.socket.send_to(&frame, to);
+        self.socket.send_to(&frame, to);
     }
 
     fn handle_frame(
@@ -682,7 +826,7 @@ impl UdpNetPeer {
                         payload: w.into_bytes(),
                     }
                     .encode();
-                    let _ = self.socket.send_to(&reject, sender);
+                    self.socket.send_to(&reject, sender);
                     return;
                 };
                 let mut w = WireWriter::with_capacity(4);
@@ -698,7 +842,7 @@ impl UdpNetPeer {
                     payload: w.into_bytes(),
                 }
                 .encode();
-                let _ = self.socket.send_to(&welcome, sender);
+                self.socket.send_to(&welcome, sender);
             }
             Channel::Welcome => {
                 if self.role != NetRole::Client || self.host_addr != Some(sender) {
@@ -760,7 +904,7 @@ impl UdpNetPeer {
                     payload: frame.payload,
                 }
                 .encode();
-                let _ = self.socket.send_to(&pong, sender);
+                self.socket.send_to(&pong, sender);
             }
             Channel::Pong => {
                 if let Some(&pid) = self.addr_to_peer.get(&sender)
@@ -925,7 +1069,7 @@ impl UdpNetPeer {
                         payload: ann.encode_beacon(),
                     }
                     .encode();
-                    let _ = self.socket.send_to(&reply, sender);
+                    self.socket.send_to(&reply, sender);
                 }
             }
             Channel::LanBeacon => {

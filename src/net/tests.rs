@@ -631,3 +631,15 @@ fn ws_fragmented_message_preserves_payload_across_interleaved_ping() {
     assert_eq!(f2.opcode, 0x2); // Reassembled BINARY message intact!
     assert_eq!(f2.payload, b"HELLO BRO");
 }
+
+#[test]
+fn parsed_ws_url_normalizes_scheme_host_and_preserves_path_case() {
+    let a = parse_ws_url("HTTPS://MyMac.Tail1234.TS.NET/broforce").unwrap();
+    assert_eq!(a.to_ws_url(), "wss://mymac.tail1234.ts.net/broforce");
+
+    let b = parse_ws_url("http://127.0.0.1:7778/BroForce").unwrap();
+    assert_eq!(b.to_ws_url(), "ws://127.0.0.1:7778/BroForce");
+
+    let c = parse_ws_url("wss://example.ts.net:443/broforce").unwrap();
+    assert_eq!(c.to_ws_url(), "wss://example.ts.net/broforce");
+}

@@ -17,6 +17,8 @@ pub mod predict;
 pub mod relay;
 pub mod tailscale;
 pub mod transport;
+#[cfg(target_arch = "wasm32")]
+mod wasm_ws;
 pub mod wire;
 pub mod ws_bridge;
 
@@ -34,7 +36,8 @@ pub use relay::{
 };
 pub use tailscale::{
     TailscaleInfo, TailscalePeer, copy_to_clipboard, decode_room_code, encode_room_code,
-    is_tailscale_addr, is_tailscale_ipv4, paste_from_clipboard, resolve_connect_addr,
+    is_tailscale_addr, is_tailscale_ipv4, paste_from_clipboard, push_wasm_paste,
+    resolve_connect_addr,
 };
 pub use transport::{DEFAULT_DISCOVERY_PORT, DEFAULT_GAME_PORT, NetEvent, UdpNetPeer};
 pub use wire::{
